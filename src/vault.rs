@@ -157,6 +157,25 @@ impl Header {
     }
 }
 
+/// Forgets the password of a folder that is unlocked, so that a new one can be
+/// chosen. Needs no password, because every file is readable already. Refuses
+/// if any encrypted data is left.
+pub fn forget_password(folder: &Path) -> Result<()> {
+    let root = canonical(folder)?;
+    let dir = root.join(VAULT_DIR);
+    let lock = take_lock(&dir)?;
+    let shards = || fs::read_dir(dir.join("data")).into_iter().flatten().flatten();
+    let has_data = shards().any(|s| fs::read_dir(s.path()).map_or(true, |mut d| d.next().is_some()));
+    if Header::load(&dir)?.state != State::Open || has_data {
+        return Err(Error::Other("This folder still holds encrypted files, so its password is needed.".into()));
+    }
+    if platform::can_guard(&root) {
+        platform::set_guard(&dir, false).context(|| "unlock the protected data folder".into())?;
+    }
+    drop(lock);
+    fs::remove_dir_all(&dir).context(|| "remove the old password".into())
+}
+
 // --- Progress and results --------------------------------------------------
 
 /// Shared with the window while work is running.
@@ -750,7 +769,12 @@ impl Vault {
     fn finish_locked(&mut self) -> Result<()> {
         if self.header.options.place_program {
             let target = self.root.join(PROGRAM);
-            if !target.exists() && let Ok(exe) = std::env::current_exe() {
+            // The running copy may be in the folder under another name, such as
+            // "Droplock (1).exe". One lock on the door is enough.
+            if let Ok(exe) = std::env::current_exe()
+                && !target.exists()
+                && !exe.parent().and_then(|p| fs::canonicalize(p).ok()).is_some_and(|p| p == self.root)
+            {
                 self.header.placed_program = fs::copy(exe, target).is_ok();
             }
         }

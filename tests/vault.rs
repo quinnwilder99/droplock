@@ -244,6 +244,26 @@ fn a_failed_second_lock_keeps_the_password() {
 }
 
 #[test]
+fn a_password_can_be_forgotten_only_while_unlocked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    put(root, "a.txt", b"1");
+    lock(root, Options { guard: true, ..PLAIN });
+    assert!(vault::forget_password(root).is_err());
+    // Editing the unauthenticated state does not help while data is left.
+    for name in ["vault.json", "vault.bak"] {
+        let file = root.join(VAULT_DIR).join(name);
+        let text = fs::read_to_string(&file).unwrap().replace("\"locked\"", "\"open\"");
+        fs::write(&file, text).unwrap();
+    }
+    assert!(vault::forget_password(root).is_err());
+    assert_eq!(unlock(root).files, 1);
+    vault::forget_password(root).unwrap();
+    assert!(!root.join(VAULT_DIR).exists());
+    assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"1");
+}
+
+#[test]
 fn a_vault_opens_only_once() {
     let tmp = tempfile::tempdir().unwrap();
     put(tmp.path(), "a", b"1");

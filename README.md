@@ -1,33 +1,43 @@
 # Droplock
 
-Droplock locks folders with a password on Windows. It is one portable `.exe` with
-nothing to install. The contents, names and dates of your files are encrypted, not
-hidden, so reading the disk on another computer or as an administrator shows nothing.
+Droplock is a padlock for folders on Windows. It is a single `.exe`. Copy it into any
+folder on any drive, double-click it, and it locks that folder with a password.
+Double-click it again to unlock. There is nothing to install.
+
+The contents, names and dates of your files are encrypted, not hidden, so reading the
+disk on another computer or as an administrator shows nothing.
 
 ## Using it
 
-**Protect a folder.** Start Droplock, drop a folder on the window and choose a
-password. Droplock shows a recovery key once. Keep it on paper: it opens the folder if
-you forget the password. Without the password or the key, nobody can open the folder.
+**Lock.** Copy `Droplock.exe` into the folder and double-click it. Choose a password
+and click *Lock*. Everything in the folder and its subfolders is encrypted in place, and
+only `Droplock.exe` stays visible.
 
-**Open a protected folder.** Start the copy of Droplock inside the folder, or drop the
-folder on the window. There are three ways to open it:
+**Unlock.** Double-click `Droplock.exe` in the folder and enter the password.
 
-| Mode | What happens | Locks again |
+| Choice | What happens | Locking it again |
 |---|---|---|
-| Virtual drive | The files appear as a drive and stay encrypted on disk | When you close Droplock |
-| Temporary | The files are decrypted into the folder | When you click *Protect again* |
-| Complete | The files are decrypted and the protection is removed | Never |
+| Unlock the folder | Your files come back | Double-click `Droplock.exe`, same password |
+| Unlock and remove the password | Your files come back | Double-click `Droplock.exe`, choose a new password |
+| Open as a virtual drive | The folder stays locked; the files appear as a drive | Close Droplock |
 
 The virtual drive needs the free [WinFsp](https://winfsp.dev/rel/) driver on the
-computer. The other two modes need nothing.
+computer. The other two choices need nothing.
 
-**Settings** has the right-click menu for folders, a password for Droplock itself, and
-options for the padlock icon, the copy of Droplock in the folder, overwriting the
-originals, and blocking deletion of the encrypted data.
+**If you forget the password, the files are lost.** To have a way back, tick *Create a
+recovery key* when you lock the folder and keep the key on paper.
 
-If the computer loses power or Droplock is closed while it works, open the folder
-again. You can finish or undo; each file is always complete in one form or the other.
+Droplock does not lock folders that Windows needs, such as `C:\`, `Windows` or your
+user folder itself. Started from one of those, or from *Other folders*, it shows a
+window where you can drop or choose any folder instead.
+
+**Settings** (under *Other folders*) has the right-click menu for folders, a password for
+Droplock itself, and options for the padlock icon, the copy of Droplock in the folder,
+overwriting the originals, and blocking deletion of the encrypted data.
+
+If the computer loses power or Droplock is closed while it works, start it from the
+folder again. You can finish or undo; each file is always complete in one form or the
+other.
 
 ## What it protects against, and what it does not
 
