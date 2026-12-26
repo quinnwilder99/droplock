@@ -1,0 +1,25 @@
+{
+  "format": "droplock",
+  "version": 2,
+  "id": "9da3f3877c9dc74e3907fc5e4dbcdb8b",
+  "state": "locked",
+  "hint": "hint für 2",
+  "kdf": {
+    "memory_kib": 64,
+    "passes": 1,
+    "lanes": 1
+  },
+  "salt": "d748aaac22f5fd3bd21d323d9a987b52",
+  "password_slot": "d7a87cf66d83a45d087b0eac64fb214c04a788ef11b33031732e7b132503df41d3172558c205e5993754bba351c9a19e62def8d2f2122f1c5a5c9612",
+  "recovery_slot": "d6c550eb2ce9adce11d21ba8c964ae7661b46b03a33410e62a8554331b3040dd8281f6320f1dcdf4a5c64d11581a6805f7e4c574d296090d45e55ba1",
+  "recovery_escrow": "23552e44be2c4e261fd86097305f5391478c982eb92c4a4b1e3f75f97b1bb097e167678c7f2624045abfd3d0f1484832c27df2e61ca5e1db8c1ff60c",
+  "mac": "dc9561800aa2846e1d3efebc1ab21ac18962efea0efc89f556349950",
+  "options": {
+    "shred": false,
+    "place_program": false,
+    "sign": false,
+    "guard": false
+  },
+  "placed_program": false,
+  "folder_attrs": null
+}

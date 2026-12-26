@@ -43,7 +43,9 @@ fn only_safe_libraries_are_loaded_at_start() {
     let names: Vec<String> = (0..)
         .map(|i| u32_at(imports + 20 * i + 12))
         .take_while(|&name| name != 0)
-        .map(|name| exe[file_offset(name)..].iter().take_while(|&&b| b != 0).map(|&b| b.to_ascii_lowercase() as char).collect())
+        .map(|name| {
+            exe[file_offset(name)..].iter().take_while(|&&b| b != 0).map(|&b| b.to_ascii_lowercase() as char).collect()
+        })
         .collect();
 
     assert!(names.iter().any(|n| n == "kernel32.dll"), "{names:?}");

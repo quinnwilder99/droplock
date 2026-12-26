@@ -1,0 +1,38 @@
+# Rules for the libraries that Droplock uses. Checked with `cargo deny check`.
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+all-features = true
+
+[advisories]
+version = 2
+
+[licenses]
+version = 2
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+# Only for the virtual drive, see the feature `drive` in Cargo.toml.
+exceptions = [
+    { allow = ["LGPL-3.0-only"], crate = "winfsp" },
+    { allow = ["LGPL-3.0-only"], crate = "winfsp-sys" },
+]
+private = { ignore = true }
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -105,10 +105,7 @@ impl Key {
             return None;
         }
         let (nonce, msg) = sealed.split_at(NONCE_LEN);
-        self.cipher()
-            .decrypt(Nonce::from_slice(nonce), Payload { msg, aad })
-            .ok()
-            .map(Zeroizing::new)
+        self.cipher().decrypt(Nonce::from_slice(nonce), Payload { msg, aad }).ok().map(Zeroizing::new)
     }
 }
 
@@ -131,7 +128,8 @@ impl Drop for ChunkCipher {
 
 impl ChunkCipher {
     pub fn new(master: &Key, id: [u8; 16]) -> Self {
-        let key = UnboundKey::new(&aead::AES_256_GCM, master.derive("file", &id).bytes()).expect("the key has 32 bytes");
+        let key =
+            UnboundKey::new(&aead::AES_256_GCM, master.derive("file", &id).bytes()).expect("the key has 32 bytes");
         ChunkCipher { key: Box::new(MaybeUninit::new(LessSafeKey::new(key))), id }
     }
 
@@ -165,7 +163,11 @@ impl ChunkCipher {
         let (body, tail) = rest.split_at_mut(rest.len() - TAG_LEN);
         let tag = self
             .key()
-            .seal_in_place_separate_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(self.aad(index)), body)
+            .seal_in_place_separate_tag(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(self.aad(index)),
+                body,
+            )
             .expect("chunk is within AES-GCM limits");
         head.copy_from_slice(&nonce);
         tail.copy_from_slice(tag.as_ref());
@@ -219,7 +221,10 @@ impl Kdf {
         let params = argon2::Params::new(self.memory_kib, self.passes, self.lanes, Some(32))
             .map_err(|_| Error::Damaged("the key settings are invalid".into()))?;
         let mut memory = Blocks::new(params.block_count()).ok_or_else(|| {
-            Error::Other(format!("This needs {} MB of free memory. Close some programs and try again.", self.memory_kib / 1024))
+            Error::Other(format!(
+                "This needs {} MB of free memory. Close some programs and try again.",
+                self.memory_kib / 1024
+            ))
         })?;
         let mut key = Key(Box::new([0; 32]));
         argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
@@ -362,7 +367,10 @@ mod tests {
     #[test]
     fn password_function_is_standard_argon2id() {
         let k = Kdf { memory_kib: 65536, passes: 2, lanes: 4 };
-        assert_eq!(hex(k.derive("password", b"somesalt").unwrap().bytes()), "1a9677b0afe81fda7b548895e7a1bfeb8668ffc19a530e37e088a668fab1c02a");
+        assert_eq!(
+            hex(k.derive("password", b"somesalt").unwrap().bytes()),
+            "1a9677b0afe81fda7b548895e7a1bfeb8668ffc19a530e37e088a668fab1c02a"
+        );
     }
 
     #[test]

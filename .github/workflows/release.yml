@@ -1,0 +1,37 @@
+name: Release
+
+# Pushing a tag such as v0.2.0 builds a draft release, to be published by hand.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      contents: write # For the draft.
+      id-token: write # For the proof of where the program was built.
+      attestations: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Build
+        shell: cmd
+        run: tools\release.cmd
+      - name: List the included software
+        run: |
+          cargo install cargo-cyclonedx --locked
+          cargo cyclonedx --format json --override-filename Droplock.cdx
+          move Droplock.cdx.json dist\
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/Droplock.exe
+      - name: Create the draft
+        run: gh release create "$env:GITHUB_REF_NAME" --draft --verify-tag --title "Droplock $env:GITHUB_REF_NAME" --notes-file CHANGELOG.md (Get-Item dist\*)
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -48,7 +48,9 @@ fn a_copied_secret_stays_out_of_the_history_and_is_removed() {
     }
     droplock::platform::copy_secret("ABCD-EFGH").unwrap();
     assert_eq!(text().as_deref(), Some("ABCD-EFGH"));
-    for name in ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+    for name in
+        ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"]
+    {
         let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
         // SAFETY: as above.
         assert!(unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(wide.as_ptr())) } != 0, "{name}");

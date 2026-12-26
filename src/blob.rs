@@ -321,6 +321,44 @@ fn open_chunks(
     Ok(())
 }
 
+/// Reads and authenticates everything that belongs to a file, without keeping
+/// any of it.
+pub fn check(
+    data_dir: &Path,
+    master: &Key,
+    data: &FileData,
+    mut tick: impl FnMut(u64) -> io::Result<()>,
+) -> io::Result<()> {
+    const CHUNKS: u64 = 16;
+    let valid = data.valid.min(data.size);
+    if valid == 0 {
+        return Ok(());
+    }
+    let src = open_stored(data_dir, data, valid)?;
+    let cipher = ChunkCipher::new(master, data.blob);
+    let total = valid.div_ceil(CHUNK as u64);
+    let mut buf = Pages::new(total.min(CHUNKS) as usize * SEALED_CHUNK);
+    let mut tick = ticker(valid, &mut tick);
+    for first in (0..total).step_by(CHUNKS as usize) {
+        let count = CHUNKS.min(total - first);
+        open_chunks(&cipher, &src, first, count, false, &mut buf, |index, plain| {
+            let wanted = (valid - index * CHUNK as u64).min(CHUNK as u64);
+            if (plain.len() as u64) < wanted { Err(damaged()) } else { Ok(()) }
+        })?;
+        tick(first + count)?;
+    }
+    Ok(())
+}
+
+/// Opens the encrypted form of a file, if all of it can be there.
+fn open_stored(data_dir: &Path, data: &FileData, valid: u64) -> io::Result<File> {
+    let src = File::open(path(data_dir, &data.blob)).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => damaged(),
+        _ => e,
+    })?;
+    if src.metadata()?.len() < sealed_len(valid) { Err(damaged()) } else { Ok(src) }
+}
+
 /// Decrypts a whole file into the empty file `dst`.
 pub fn decrypt(
     data_dir: &Path,
@@ -332,14 +370,7 @@ pub fn decrypt(
 ) -> io::Result<()> {
     let valid = data.valid.min(data.size);
     if valid > 0 {
-        let src = File::open(path(data_dir, &data.blob)).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => damaged(),
-            _ => e,
-        })?;
-        // Checked before space for it is reserved.
-        if src.metadata()?.len() < sealed_len(valid) {
-            return Err(damaged());
-        }
+        let src = open_stored(data_dir, data, valid)?;
         let cipher = ChunkCipher::new(master, data.blob);
         with_plan(valid, disk, |plan| {
             let fill = |file: &File, first: u64, part: &mut [u8]| {
@@ -570,8 +601,7 @@ impl OpenBlob {
         // A file that shrank and grew again can have old bytes behind this
         // chunk. A short chunk would run into them, so it is padded to full
         // size. The padding lies beyond `valid` and is never read as data.
-        if self.chunk.len() < CHUNK
-            && self.file(true)?.metadata()?.len() > start + (self.chunk.len() + OVERHEAD) as u64
+        if self.chunk.len() < CHUNK && self.file(true)?.metadata()?.len() > start + (self.chunk.len() + OVERHEAD) as u64
         {
             self.chunk.resize(CHUNK, 0);
         }
@@ -746,8 +776,25 @@ mod tests {
         const WINDOW: u64 = 16 << 20;
         let chunk = CHUNK as u64;
         let sizes = [
-            1, 4095, 4096, 4097, chunk - 1, chunk, chunk + 1, 16 * chunk - 1, 16 * chunk, 16 * chunk + 1, 40 * chunk + 5,
-            LARGE - 1, LARGE, LARGE + 1, WINDOW - 1, WINDOW, WINDOW + 1, WINDOW + 4096, 2 * WINDOW + 3 * chunk + 77,
+            1,
+            4095,
+            4096,
+            4097,
+            chunk - 1,
+            chunk,
+            chunk + 1,
+            16 * chunk - 1,
+            16 * chunk,
+            16 * chunk + 1,
+            40 * chunk + 5,
+            LARGE - 1,
+            LARGE,
+            LARGE + 1,
+            WINDOW - 1,
+            WINDOW,
+            WINDOW + 1,
+            WINDOW + 4096,
+            2 * WINDOW + 3 * chunk + 77,
         ];
         let master = Key::generate();
         std::thread::scope(|s| {

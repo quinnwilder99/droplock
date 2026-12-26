@@ -1,0 +1,13 @@
+The virtual drive uses WinFsp - Windows File System Proxy,
+Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp
+
+Droplock is written in Rust and contains its standard library,
+Copyright (c) The Rust Project Contributors, MIT or Apache License 2.0.
+{{#each licenses}}
+
+--------------------------------------------------------------------------------
+{{{name}}}
+Used by:{{#each used_by}} {{crate.name}} {{crate.version}}{{#unless @last}},{{/unless}}{{/each}}
+
+{{{text}}}
+{{/each}}

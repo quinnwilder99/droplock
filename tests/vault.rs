@@ -428,8 +428,7 @@ fn killed_at_any_moment() {
                 }
                 // Large files are processed in another way.
                 put(root, "large.bin", &noise(18 << 20, 5));
-                let contents =
-                    |s: Snapshot| s.into_iter().map(|(k, v)| (k, v.2)).collect::<BTreeMap<_, _>>();
+                let contents = |s: Snapshot| s.into_iter().map(|(k, v)| (k, v.2)).collect::<BTreeMap<_, _>>();
                 let before = contents(snapshot(root));
                 drop(create(root, Options { shred: true, ..PLAIN }));
                 let (mut busy, mut partial) = (0, 0);
@@ -463,7 +462,9 @@ fn killed_at_any_moment() {
                     assert!(report.problems.is_empty() && report.notes.is_empty(), "{report:?}");
                     assert_eq!(contents(snapshot(root)), before, "worker {worker} round {round} after {wait} ms");
                 }
-                println!("worker {worker}: {busy} of 12 kills landed mid-operation, {partial} with files on both sides");
+                println!(
+                    "worker {worker}: {busy} of 12 kills landed mid-operation, {partial} with files on both sides"
+                );
             });
         }
     });

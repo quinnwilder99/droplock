@@ -6,9 +6,7 @@
 use crate::blob::OpenBlob;
 use crate::error::{Error, Result};
 use crate::platform;
-use crate::tree::{
-    ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_NORMAL, BlobId, FileData, Kind, Meta, Node, NodeId, ROOT, Tree,
-};
+use crate::tree::{ATTR_ARCHIVE, ATTR_DIRECTORY, ATTR_NORMAL, BlobId, FileData, Kind, Meta, Node, NodeId, ROOT, Tree};
 use crate::vault::Vault;
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,6 +26,9 @@ use winfsp::host::{FileSystemHost, VolumeParams};
 use winfsp::{FspError, U16CStr};
 
 type FsResult<T> = winfsp::Result<T>;
+
+/// Whether this build of Droplock can open virtual drives at all.
+pub const SUPPORTED: bool = true;
 
 const FILE_DIRECTORY_FILE: u32 = 1;
 /// How often changes are committed to disk while the drive is open.
@@ -84,8 +85,7 @@ impl Shared {
         let doomed = std::mem::take(&mut *self.doomed.lock());
         let shrunk = std::mem::take(&mut *self.shrunk.lock());
         let snapshot = self.tree.read().clone();
-        let files: Vec<(NodeId, Arc<OpenFile>)> =
-            self.files.lock().iter().map(|(id, f)| (*id, f.clone())).collect();
+        let files: Vec<(NodeId, Arc<OpenFile>)> = self.files.lock().iter().map(|(id, f)| (*id, f.clone())).collect();
 
         let result = files
             .iter()
@@ -116,9 +116,7 @@ impl Shared {
         }
         drop(files);
         self.files.lock().retain(|_, f| {
-            f.handles.load(SeqCst) > 0
-                || Arc::strong_count(f) > 1
-                || !f.blob.try_lock().is_some_and(|b| b.is_clean())
+            f.handles.load(SeqCst) > 0 || Arc::strong_count(f) > 1 || !f.blob.try_lock().is_some_and(|b| b.is_clean())
         });
         Ok(())
     }

@@ -53,8 +53,7 @@ pub fn is_older_than_seen(id: &str, generation: u64) -> bool {
     let last = seen.insert(id.to_owned(), generation);
     if last != Some(generation) {
         // Without this file only the warning is lost.
-        let _ = fs::create_dir_all(file.parent().expect("the file is inside a directory"));
-        let _ = serde_json::to_vec(&seen).map(|b| fs::write(&file, b));
+        let _ = serde_json::to_vec(&seen).map(|b| write(&file, &b));
     }
     last.is_some_and(|last| generation < last)
 }
@@ -65,6 +64,14 @@ struct Login {
     kdf: Kdf,
     salt: String,
     check: String,
+}
+
+/// Replaces a file in one step, so that a crash cannot leave half of it.
+fn write(file: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(file.parent().expect("the file is inside a directory"))?;
+    let new = file.with_extension("new");
+    fs::write(&new, bytes)?;
+    platform::move_replace(&new, file)
 }
 
 fn file(name: &str) -> Option<PathBuf> {
@@ -96,11 +103,7 @@ impl Settings {
 
     pub fn save(&self) -> io::Result<()> {
         let file = file("settings.json").ok_or_else(|| io::Error::other("the user profile was not found"))?;
-        fs::create_dir_all(file.parent().expect("the file is inside a directory"))?;
-        // In one step, so that a crash cannot leave half a file.
-        let new = file.with_extension("new");
-        fs::write(&new, serde_json::to_vec_pretty(self)?)?;
-        platform::move_replace(&new, &file)
+        write(&file, &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn remember(&mut self, folder: &Path) {

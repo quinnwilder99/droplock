@@ -1,7 +1,8 @@
 [package]
 name = "droplock"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+publish = false
 description = "Portable folder locker with real AES-256 encryption"
 
 [lib]
@@ -11,6 +12,13 @@ path = "src/lib.rs"
 [[bin]]
 name = "droplock"
 path = "src/main.rs"
+
+[features]
+default = ["drive"]
+# The virtual drive. WinFsp is free only for open source programs (GPL version 3
+# with an exception), and the library that connects to it is LGPL version 3.
+# Everything works without this, except opening a folder as a drive.
+drive = ["dep:winfsp"]
 
 [dependencies]
 aes-gcm = { version = "0.10", features = ["zeroize"] }
@@ -26,14 +34,17 @@ serde_json = "1"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 rayon = "1"
 parking_lot = "0.12"
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wgpu_no_default_features"] }
+# Direct3D 12, for computers without a graphics driver that has OpenGL.
+wgpu = { version = "30", default-features = false, features = ["std", "dx12", "wgsl"] }
 rfd = "0.15"
 raw-window-handle = "0.6"
 zxcvbn = "3"
-winfsp = "0.13"
+winfsp = { version = "0.13", optional = true }
 windows = { version = "0.61", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
@@ -43,11 +54,14 @@ windows = { version = "0.61", features = [
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

@@ -113,20 +113,14 @@ pub fn is_safe_name(name: &str) -> bool {
 
 impl Default for Tree {
     fn default() -> Self {
-        let root = Node {
-            name: String::new(),
-            parent: ROOT,
-            meta: Meta::default(),
-            kind: Kind::Dir(BTreeMap::new()),
-        };
+        let root = Node { name: String::new(), parent: ROOT, meta: Meta::default(), kind: Kind::Dir(BTreeMap::new()) };
         Tree { next: 1, nodes: HashMap::from([(ROOT, root)]) }
     }
 }
 
 impl Tree {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        let tree: Tree =
-            postcard::from_bytes(bytes).map_err(|_| Error::Damaged("the index is unreadable".into()))?;
+        let tree: Tree = postcard::from_bytes(bytes).map_err(|_| Error::Damaged("the index is unreadable".into()))?;
         tree.validate()?;
         Ok(tree)
     }

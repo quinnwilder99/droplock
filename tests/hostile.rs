@@ -33,8 +33,16 @@ fn planted_links_cannot_destroy_other_files() {
         junction(&link, victim.path());
 
         let result = Vault::open(tmp.path(), "pw").and_then(|mut v| v.unlock(&Progress::default()));
-        assert_eq!(fs::read(victim.path().join("thesis.txt")).ok().as_deref(), Some(&b"years of work"[..]), "via {place}");
-        assert_eq!(fs::read(victim.path().join("sub/photo.jpg")).ok().as_deref(), Some(&b"memories"[..]), "via {place}");
+        assert_eq!(
+            fs::read(victim.path().join("thesis.txt")).ok().as_deref(),
+            Some(&b"years of work"[..]),
+            "via {place}"
+        );
+        assert_eq!(
+            fs::read(victim.path().join("sub/photo.jpg")).ok().as_deref(),
+            Some(&b"memories"[..]),
+            "via {place}"
+        );
         assert!(result.is_err(), "a vault with planted links was accepted ({place})");
     }
 }
@@ -150,28 +158,40 @@ fn an_older_copy_has_a_smaller_generation() {
     assert_eq!(restored.id(), v.id());
 }
 
-/// Folders locked by the first released version must keep opening.
+/// Every format must keep opening, forever. The samples must never be replaced:
+/// folders like them exist.
 #[test]
-fn folders_from_version_1_open_and_are_upgraded() {
+fn folders_from_earlier_versions_open() {
     let key = RecoveryKey::parse("0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ").unwrap();
-    let sample = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1");
-    for by_key in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        copy_dir(&sample, root);
-        let mut v = if by_key { Vault::open_with_recovery(root, &key) } else { Vault::open(root, "old password") }.unwrap();
-        assert!(v.warnings.is_empty(), "{:?}", v.warnings);
-        assert_eq!(v.header.hint, "old hint");
-        v.unlock(&Progress::default()).unwrap();
-        assert_eq!(fs::read(root.join("note.txt")).unwrap(), b"locked by version 1");
-        assert_eq!(fs::read(root.join("sub/data.bin")).unwrap(), vec![7u8; 70_000]);
-        v.lock(&Progress::default()).unwrap();
-        drop(v);
-        // Both ways in still work after the upgrade.
-        let json = fs::read_to_string(root.join(VAULT_DIR).join("vault.json")).unwrap();
-        assert!(json.contains("\"version\": 2"));
-        assert_eq!(json.contains("524288"), !by_key, "the password function was not strengthened");
-        assert_eq!(Vault::open(root, "old password").unwrap().totals().0, 2);
-        assert_eq!(Vault::open_with_recovery(root, &key).unwrap().totals().0, 2);
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (version, password, hint, count) in
+        [("1", "old password", "old hint", 2), ("2", "второй password", "hint für 2", 3)]
+    {
+        for by_key in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            copy_dir(&samples.join(format!("v{version}")), root);
+            let open = || if by_key { Vault::open_with_recovery(root, &key) } else { Vault::open(root, password) };
+            let mut v = open().unwrap();
+            assert!(v.warnings.is_empty(), "{:?}", v.warnings);
+            assert_eq!(v.header.hint, hint);
+            assert_eq!(v.check(&Progress::default()).unwrap().files, count);
+            v.unlock(&Progress::default()).unwrap();
+            assert_eq!(fs::read_to_string(root.join("note.txt")).unwrap(), format!("locked by version {version}"));
+            assert_eq!(fs::read(root.join("sub/data.bin")).unwrap(), vec![7u8; 70_000]);
+            if version == "2" {
+                assert_eq!(fs::read(root.join("note.txt:extra")).unwrap(), b"attached");
+                assert_eq!(fs::read(root.join("sub/größer/leer")).unwrap(), b"");
+            }
+            v.lock(&Progress::default()).unwrap();
+            drop(v);
+            // Both ways in still work after the upgrade.
+            let json = fs::read_to_string(root.join(VAULT_DIR).join("vault.json")).unwrap();
+            assert!(json.contains("\"version\": 2"));
+            let strengthened = version == "1" && !by_key;
+            assert_eq!(json.contains("524288"), strengthened, "the password function was not strengthened");
+            assert_eq!(Vault::open(root, password).unwrap().totals().0, count);
+            assert_eq!(Vault::open_with_recovery(root, &key).unwrap().totals().0, count);
+        }
     }
 }

@@ -1,0 +1,48 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1" # Weekly, for newly reported problems in libraries.
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install the virtual drive's driver
+        run: choco install winfsp -y --no-progress
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Lints
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Lints, without the virtual drive
+        run: cargo clippy --locked --no-default-features -- -D warnings
+      - name: Install what the independent reader needs
+        run: pip install cryptography argon2-cffi
+      - name: Tests
+        run: cargo test --locked
+        env:
+          DROPLOCK_NEEDS_EVERYTHING: 1 # Fail instead of skipping tests.
+
+  libraries:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Known vulnerabilities, licenses and sources
+        run: |
+          cargo install cargo-deny --locked
+          cargo deny check

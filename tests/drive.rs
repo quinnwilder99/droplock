@@ -1,15 +1,27 @@
 //! Tests of the virtual drive. They need WinFsp and are skipped without it.
+//!
+//! Do not end this program by force. It uses drives that it provides itself, and
+//! Windows would hang on them until the next restart. See `tests/powercut.rs`.
+
+#![cfg(feature = "drive")]
 
 use droplock::crypto::Kdf;
 use droplock::platform;
 use droplock::vault::{Options, Progress, VAULT_DIR, Vault};
-use droplock::vfs::{self, Mounted};
+use droplock::vfs::Mounted;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const FAST: Kdf = Kdf { memory_kib: 64, passes: 1, lanes: 1 };
 const PLAIN: Options = Options { shred: false, place_program: false, sign: false, guard: false };
+
+/// Without WinFsp there is nothing to test, unless everything has to be.
+fn no_winfsp() -> bool {
+    let missing = !droplock::vfs::available();
+    assert!(!missing || std::env::var_os("DROPLOCK_NEEDS_EVERYTHING").is_none(), "WinFsp is not installed");
+    missing
+}
 
 /// Each test uses its own letter so that they can run side by side.
 fn mount(vault: Vault, nth: usize) -> (Mounted, PathBuf) {
@@ -43,7 +55,7 @@ fn blobs(folder: &Path) -> usize {
 
 #[test]
 fn everyday_file_operations() {
-    if !vfs::available() {
+    if no_winfsp() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -67,8 +79,7 @@ fn everyday_file_operations() {
     f.write_all(b" appended").unwrap();
     assert_eq!(m.open_files(), ["Docs\\Report.txt"]);
     drop(f);
-    let mut names: Vec<_> =
-        fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    let mut names: Vec<_> = fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     names.sort();
     assert_eq!(names, ["Docs", "MOVED"]);
     fs::write(d.join("gone.txt"), b"delete me").unwrap();
@@ -104,7 +115,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 /// compared with a model, then compared again after the drive is closed.
 #[test]
 fn random_operations_match_a_model() {
-    if !vfs::available() {
+    if no_winfsp() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -165,7 +176,7 @@ fn random_operations_match_a_model() {
 
 #[test]
 fn many_files_and_metadata_survive() {
-    if !vfs::available() {
+    if no_winfsp() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
@@ -191,7 +202,7 @@ fn many_files_and_metadata_survive() {
 
 #[test]
 fn tampered_data_reads_as_an_error() {
-    if !vfs::available() {
+    if no_winfsp() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();

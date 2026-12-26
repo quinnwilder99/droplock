@@ -1,1 +1,4 @@
+# The same bytes everywhere, or the same source would not give the same program.
+* text=auto eol=lf
+*.cmd text eol=crlf
 tests/fixtures/** -text

@@ -10,9 +10,15 @@ pub enum Error {
     AlreadyOpen,
     /// Nothing was changed because other programs are using these files.
     InUse(Vec<PathBuf>),
-    NoSpace { needed: u64, free: u64 },
+    NoSpace {
+        needed: u64,
+        free: u64,
+    },
     Cancelled,
-    Io { what: String, source: std::io::Error },
+    Io {
+        what: String,
+        source: std::io::Error,
+    },
     Other(String),
 }
 
@@ -60,9 +66,29 @@ pub fn human(bytes: u64) -> String {
     let mut v = bytes as f64;
     for unit in ["bytes", "KB", "MB", "GB"] {
         if v < 1024.0 {
-            return if unit == "bytes" { format!("{bytes} bytes") } else { format!("{v:.1} {unit}") };
+            return match (unit, bytes) {
+                (_, 1) => "1 byte".into(),
+                ("bytes", _) => format!("{bytes} bytes"),
+                _ => format!("{v:.1} {unit}"),
+            };
         }
         v /= 1024.0;
     }
     format!("{v:.1} TB")
+}
+
+/// "1 file" or "2 files".
+pub fn files(count: u64) -> String {
+    if count == 1 { "1 file".into() } else { format!("{count} files") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amounts_read_well() {
+        assert_eq!([0, 1, 1023, 1024, 1 << 30].map(human), ["0 bytes", "1 byte", "1023 bytes", "1.0 KB", "1.0 GB"]);
+        assert_eq!([0, 1, 2].map(files), ["0 files", "1 file", "2 files"]);
+    }
 }

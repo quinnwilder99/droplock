@@ -8,13 +8,17 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{FileExt, FileTimesExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, SystemTime};
 use windows::Wdk::Storage::FileSystem::NtFlushBuffersFileEx;
-use windows::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor,
+};
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    SE_KERNEL_OBJECT, SetSecurityInfo,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    SetSecurityInfo,
 };
 use windows::Win32::Security::{
     DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -24,24 +28,29 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
 use windows::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
+use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualLock,
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    VirtualAlloc, VirtualFree, VirtualLock,
 };
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::SystemServices::PROCESS_MITIGATION_IMAGE_LOAD_POLICY;
-use windows::Win32::System::Ioctl::*;
-use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcessToken, ProcessImageLoadPolicy, SetProcessMitigationPolicy,
 };
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{
     SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SW_SHOWNORMAL, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    CallWindowProcW, GWLP_WNDPROC, GetWindowLongPtrW, SPI_GETHIGHCONTRAST, SW_SHOWNORMAL, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SystemParametersInfoW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_QUERYENDSESSION, WNDPROC,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -67,6 +76,43 @@ pub fn display_path(path: &Path) -> PathBuf {
     } else {
         path.to_owned()
     }
+}
+
+/// The one true path of an existing file or directory, with every link in it
+/// resolved. Unlike `fs::canonicalize`, it also knows RAM disks and other
+/// drives that the Windows mount manager has not heard of.
+pub fn real_path(path: &Path) -> io::Result<PathBuf> {
+    fs::canonicalize(path).or_else(|e| {
+        let file = open_any(path).map_err(|_| e)?;
+        let mut rest = vec![0u16; 1 << 15];
+        // SAFETY: the handle is live and the buffer knows its own length.
+        let len =
+            unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut rest, VOLUME_NAME_NONE) } as usize;
+        if len == 0 || len >= rest.len() {
+            return Err(io::Error::last_os_error());
+        }
+        let absolute = std::path::absolute(path)?;
+        let Some(Component::Prefix(drive)) = absolute.components().next() else { return Ok(absolute) };
+        let mut real = match drive.kind() {
+            Prefix::Disk(letter) => OsString::from(format!(r"\\?\{}:", char::from(letter))),
+            _ => drive.as_os_str().to_owned(),
+        };
+        real.push(OsString::from_wide(&rest[..len]));
+        // A link may lead to another drive, whose letter is not known then.
+        let same = identity(&open_any(real.as_ref())?)? == identity(&file)?;
+        if same { Ok(real.into()) } else { Err(io::Error::other("it is behind a link to another drive")) }
+    })
+}
+
+/// Opens a file or directory only to ask about it.
+fn open_any(path: &Path) -> io::Result<File> {
+    OpenOptions::new().access_mode(0).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(path)
+}
+
+/// Two handles with the same value refer to the same file.
+fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
+    let info = information(file)?;
+    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
 }
 
 /// Converts an error so that `raw_os_error` gives the plain Windows code. The
@@ -142,8 +188,7 @@ pub fn apply_meta(path: &Path, meta: &Meta) -> io::Result<()> {
 pub fn set_attrs(path: &Path, attrs: u32) -> io::Result<()> {
     let attrs = if attrs == 0 { FILE_ATTRIBUTE_NORMAL.0 } else { attrs };
     // SAFETY: the path is null-terminated and outlives the call.
-    unsafe { SetFileAttributesW(PCWSTR(wide(path).as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs)) }
-        .map_err(win)
+    unsafe { SetFileAttributesW(PCWSTR(wide(path).as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs)) }.map_err(win)
 }
 
 pub fn get_attrs(path: &Path) -> io::Result<u32> {
@@ -182,11 +227,15 @@ pub fn overwrite(file: &File, len: u64, disk: Disk, direct: bool) -> io::Result<
     disk.send(file, FLUSH_FLAGS_FILE_DATA_ONLY)
 }
 
-pub fn link_count(file: &File) -> io::Result<u32> {
+fn information(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is valid for the lifetime of `file`.
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(win)?;
-    Ok(info.nNumberOfLinks)
+    Ok(info)
+}
+
+pub fn link_count(file: &File) -> io::Result<u32> {
+    information(file).map(|i| i.nNumberOfLinks)
 }
 
 /// Opens an original that is about to be moved away, overwritten and deleted,
@@ -349,9 +398,8 @@ impl Disk {
         if self.together {
             let mut status = IO_STATUS_BLOCK::default();
             // SAFETY: the handle is live, and this operation has no parameters.
-            let result = unsafe {
-                NtFlushBuffersFileEx(HANDLE(file.as_raw_handle()), flags, std::ptr::null(), 0, &mut status)
-            };
+            let result =
+                unsafe { NtFlushBuffersFileEx(HANDLE(file.as_raw_handle()), flags, std::ptr::null(), 0, &mut status) };
             if result.is_ok() {
                 return Ok(());
             }
@@ -407,14 +455,8 @@ pub fn read_streams(path: &Path) -> io::Result<Vec<Stream>> {
     let mut data = WIN32_FIND_STREAM_DATA::default();
     let mut out = Vec::new();
     // SAFETY: `data` is the structure FindStreamInfoStandard requires.
-    let find = unsafe {
-        FindFirstStreamW(
-            PCWSTR(wide(path).as_ptr()),
-            FindStreamInfoStandard,
-            (&raw mut data).cast(),
-            None,
-        )
-    };
+    let find =
+        unsafe { FindFirstStreamW(PCWSTR(wide(path).as_ptr()), FindStreamInfoStandard, (&raw mut data).cast(), None) };
     // File systems without streams (FAT, exFAT) report an error here.
     let Ok(find) = find else { return Ok(out) };
     let result = loop {
@@ -470,27 +512,18 @@ pub fn disk_space(dir: &Path) -> io::Result<Space> {
         path.push("\\");
     }
     // SAFETY: the out-pointers refer to live u64 values.
-    unsafe {
-        GetDiskFreeSpaceExW(
-            PCWSTR(wide(path).as_ptr()),
-            Some(&mut space.free),
-            Some(&mut space.total),
-            None,
-        )
-    }
-    .map_err(win)?;
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide(path).as_ptr()), Some(&mut space.free), Some(&mut space.total), None) }
+        .map_err(win)?;
     Ok(space)
 }
 
 /// The file system's name, such as "NTFS" or "FAT32".
 pub fn file_system(path: &Path) -> io::Result<String> {
-    let mut root = [0u16; 512];
     let mut name = [0u16; 64];
-    // SAFETY: all buffers are passed with their real lengths.
-    unsafe {
-        GetVolumePathNameW(PCWSTR(wide(path).as_ptr()), &mut root).map_err(win)?;
-        GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, None, Some(&mut name)).map_err(win)?;
-    }
+    let file = open_any(path)?;
+    // SAFETY: the handle is live and the buffer knows its own length.
+    unsafe { GetVolumeInformationByHandleW(HANDLE(file.as_raw_handle()), None, None, None, None, Some(&mut name)) }
+        .map_err(win)?;
     let len = name.iter().position(|c| *c == 0).unwrap_or(0);
     Ok(String::from_utf16_lossy(&name[..len]))
 }
@@ -505,7 +538,7 @@ pub fn free_letters() -> Vec<char> {
 /// Refuses folders whose encryption would break Windows or the user's account.
 pub fn refuse_reason(root: &Path) -> Option<&'static str> {
     let norm = |p: &Path| {
-        let p = fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+        let p = real_path(p).unwrap_or_else(|_| p.to_owned());
         display_path(&p).to_string_lossy().trim_end_matches('\\').to_lowercase()
     };
     // "C:" alone means the current directory of that drive, hence the slash.
@@ -516,20 +549,28 @@ pub fn refuse_reason(root: &Path) -> Option<&'static str> {
         })
     };
     let root = norm(root);
-    let inside = |path: &str, dir: &str| {
-        path == dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('\\'))
-    };
+    let inside =
+        |path: &str, dir: &str| path == dir || path.strip_prefix(dir).is_some_and(|rest| rest.starts_with('\\'));
     for name in ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
         if var(name).is_some_and(|dir| inside(&root, &dir)) {
             return Some("This folder belongs to Windows or to installed programs.");
         }
     }
     for name in [
-        "SystemDrive", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "PUBLIC",
-        "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+        "SystemDrive",
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "PUBLIC",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
     ] {
         if var(name).is_some_and(|dir| inside(&dir, &root)) {
-            return Some("Windows or your user account needs files in this folder to work. Choose a folder inside it instead.");
+            return Some(
+                "Windows or your user account needs files in this folder to work. Choose a folder inside it instead.",
+            );
         }
     }
     None
@@ -617,8 +658,21 @@ pub fn refresh_icon(path: &Path) {
     unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, Some(path.as_ptr().cast()), None) }
 }
 
-/// Opens a folder in Explorer or a web page in the browser.
-pub fn shell_open(target: impl AsRef<OsStr>) {
+/// Shows a folder in Explorer. Explorer does all the work: if this program
+/// touched its own virtual drive and was ended at that moment, Windows would
+/// hang on the drive until the next restart.
+pub fn show_folder(folder: impl AsRef<OsStr>) {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let mut arg = folder.as_ref().to_owned();
+    if !arg.to_string_lossy().ends_with('\\') {
+        // Explorer would split the name at a comma.
+        arg = OsString::from_iter([OsStr::new("\""), &arg, OsStr::new("\"")]);
+    }
+    let _ = std::process::Command::new(Path::new(&root).join("explorer.exe")).raw_arg(arg).spawn();
+}
+
+/// Opens a web page in the browser.
+pub fn open_page(target: &str) {
     let target = wide(target);
     // SAFETY: the strings are null-terminated and outlive the call.
     unsafe {
@@ -626,8 +680,7 @@ pub fn shell_open(target: impl AsRef<OsStr>) {
     }
 }
 
-const MENU_KEYS: [&str; 2] =
-    [r"Software\Classes\Directory\shell\Droplock", r"Software\Classes\Drive\shell\Droplock"];
+const MENU_KEYS: [&str; 2] = [r"Software\Classes\Directory\shell\Droplock", r"Software\Classes\Drive\shell\Droplock"];
 
 /// The command registered for the right-click menu, if any.
 pub fn context_menu() -> Option<String> {
@@ -759,7 +812,7 @@ pub fn hide_from_capture(window: isize, hide: bool) {
     let _ = unsafe { SetWindowDisplayAffinity(HWND(window as *mut _), mode) };
 }
 
-static COPIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static COPIED: AtomicU32 = AtomicU32::new(0);
 
 /// Copies a secret, keeps it out of the clipboard history and the cloud
 /// clipboard, and removes it after half a minute.
@@ -784,13 +837,17 @@ pub fn copy_secret(text: &str) -> io::Result<()> {
     unsafe {
         OpenClipboard(None).map_err(win)?;
         let result = EmptyClipboard().map_err(win).and_then(|()| {
-            for name in ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+            for name in [
+                "ExcludeClipboardContentFromMonitorProcessing",
+                "CanIncludeInClipboardHistory",
+                "CanUploadToCloudClipboard",
+            ] {
                 put(RegisterClipboardFormatW(PCWSTR(wide(name).as_ptr())), &0u32.to_le_bytes())?;
             }
             put(13, &text) // CF_UNICODETEXT
         });
         let _ = CloseClipboard();
-        COPIED.store(GetClipboardSequenceNumber(), std::sync::atomic::Ordering::SeqCst);
+        COPIED.store(GetClipboardSequenceNumber(), SeqCst);
         result?;
     }
     std::thread::spawn(|| {
@@ -802,13 +859,122 @@ pub fn copy_secret(text: &str) -> io::Result<()> {
 
 /// Empties the clipboard if it still holds the last secret.
 pub fn clear_copied_secret() {
-    let copied = COPIED.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let copied = COPIED.swap(0, SeqCst);
     // SAFETY: opened and closed in pairs.
     unsafe {
         if copied != 0 && copied == GetClipboardSequenceNumber() && OpenClipboard(None).is_ok() {
             let _ = EmptyClipboard();
             let _ = CloseClipboard();
         }
+    }
+}
+
+static WORKING: AtomicUsize = AtomicUsize::new(0);
+
+/// Exists while files are being encrypted or decrypted. Keeps the computer from
+/// going to sleep, and, with [`guard_shutdown`], from shutting down unasked.
+pub struct Working(());
+
+impl Working {
+    /// Must be dropped by the thread that called this.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Working {
+        WORKING.fetch_add(1, SeqCst);
+        // SAFETY: only sets a flag of this thread.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+        Working(())
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        WORKING.fetch_sub(1, SeqCst);
+    }
+}
+
+static WINDOW_PROCEDURE: AtomicIsize = AtomicIsize::new(0);
+
+/// Lets Windows tell the user that Droplock is still working when they shut
+/// down, sign out or restart. They can still choose to do it anyway.
+pub fn guard_shutdown(window: isize) {
+    unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        // SAFETY: Windows calls this with valid arguments, which are passed on
+        // to the procedure that was set before.
+        unsafe {
+            if message == WM_QUERYENDSESSION {
+                if WORKING.load(SeqCst) > 0 {
+                    let why = wide("Droplock is still encrypting or decrypting your files.");
+                    let _ = ShutdownBlockReasonCreate(window, PCWSTR(why.as_ptr()));
+                    return LRESULT(0);
+                }
+                let _ = ShutdownBlockReasonDestroy(window);
+            }
+            let before = std::mem::transmute::<isize, WNDPROC>(WINDOW_PROCEDURE.load(SeqCst));
+            CallWindowProcW(before, window, message, w, l)
+        }
+    }
+    let window = HWND(window as *mut _);
+    // SAFETY: called by the thread of the window, so no message arrives between
+    // these steps. An invalid handle only makes the calls fail.
+    unsafe {
+        let before = GetWindowLongPtrW(window, GWLP_WNDPROC);
+        if before != 0 {
+            WINDOW_PROCEDURE.store(before, SeqCst);
+            SetWindowLongPtrW(window, GWLP_WNDPROC, procedure as *const () as isize);
+        }
+    }
+}
+
+/// How much larger than usual the user wants text to be: 1.0 to 2.25.
+pub fn text_scale() -> f32 {
+    let (mut percent, mut size) = (100u32, 4u32);
+    let key = wide(r"Software\Microsoft\Accessibility");
+    let name = wide("TextScaleFactor");
+    // SAFETY: the buffer is passed with its real size.
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut percent).cast()),
+            Some(&mut size),
+        )
+    };
+    if r.is_ok() { percent.clamp(100, 225) as f32 / 100.0 } else { 1.0 }
+}
+
+/// The colors of a high contrast theme, each as red, green and blue.
+#[derive(Clone, Copy)]
+pub struct Contrast {
+    pub window: [u8; 3],
+    pub text: [u8; 3],
+    pub link: [u8; 3],
+    pub button: [u8; 3],
+    pub button_text: [u8; 3],
+}
+
+/// Set if the user has turned on a high contrast theme in Windows.
+pub fn high_contrast() -> Option<Contrast> {
+    let mut info = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    // SAFETY: the structure has the size it says.
+    unsafe {
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, info.cbSize, Some((&raw mut info).cast()), Default::default())
+            .ok()?;
+        let color = |index| {
+            let [r, g, b, _] = GetSysColor(index).to_le_bytes();
+            [r, g, b]
+        };
+        info.dwFlags.contains(HCF_HIGHCONTRASTON).then(|| Contrast {
+            window: color(COLOR_WINDOW),
+            text: color(COLOR_WINDOWTEXT),
+            link: color(COLOR_HOTLIGHT),
+            button: color(COLOR_HIGHLIGHT),
+            button_text: color(COLOR_HIGHLIGHTTEXT),
+        })
     }
 }
 
@@ -876,13 +1042,8 @@ fn current_user_sid() -> io::Result<String> {
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(win)?;
         let mut buf = [0u64; 32];
         let mut len = 0;
-        let got = GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buf.as_mut_ptr().cast()),
-            size_of_val(&buf) as u32,
-            &mut len,
-        );
+        let got =
+            GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), size_of_val(&buf) as u32, &mut len);
         let _ = CloseHandle(token);
         got.map_err(win)?;
         let user = &*buf.as_ptr().cast::<TOKEN_USER>();

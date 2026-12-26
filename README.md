@@ -48,7 +48,16 @@ overwriting the originals, and blocking deletion of the encrypted data.
 
 If the computer loses power or Droplock is closed while it works, start it from the
 folder again. You can finish or undo; each file is always complete in one form or the
-other.
+other. While files are being encrypted or decrypted, the computer does not go to sleep, and
+Windows asks before it shuts down.
+
+**Check the files.** Disks and USB sticks wear out. *Check the locked files for damage*, in
+the window of a locked folder, reads everything and says what can be restored. It does not
+unlock the folder and writes no readable file.
+
+**If the window does not open or looks wrong,** start `Droplock.exe --safe-graphics`. It then
+draws without the graphics card. Droplock does this by itself when there is no graphics
+driver, for example in a virtual machine.
 
 ## What it protects against, and what it does not
 
@@ -64,8 +73,8 @@ one, so there is no check that a special string or an edited file could skip.
 
 No program is impossible to break. Droplock does not protect against:
 
-- **A weak password.** Each guess costs 512 MB of memory and about a second on an
-  ordinary computer, but a guessable password can still be found.
+- **A weak password.** Each guess costs 512 MB of memory and keeps four processor cores
+  busy for about half a second, but a guessable password can still be found.
 - **Malware or another person using your account while a folder is open.** Droplock stops
   ordinary programs from reading its memory, but not a keylogger or an administrator.
   While the *Unlocked* window is open, it keeps the keys for *Lock again*. Close it when
@@ -75,8 +84,8 @@ No program is impossible to break. Droplock does not protect against:
   your own copy: start that, click *Other folders* and choose the folder. It warns you
   when the program in the folder is a different one.
 - **Copies made elsewhere before or while the folder was open.** Examples are backups,
-  cloud version history, Windows shadow copies, thumbnails, the page file and temporary
-  files of other programs. Overwriting the originals does not reliably clear SSDs and
+  cloud version history, Windows shadow copies, thumbnails, the page file, the
+  hibernation file and temporary files of other programs. Overwriting the originals does not reliably clear SSDs and
   USB sticks, which can keep old copies internally. Encrypting the whole disk with
   BitLocker closes these gaps.
 - **Someone deleting the folder.** On internal NTFS drives Droplock blocks accidental
@@ -89,7 +98,15 @@ changed.
 Not kept: custom permissions, NTFS compression, and data streams attached to folders.
 Links are left as they are and what they point to is not encrypted.
 
+[SECURITY.md](SECURITY.md) lists each threat, what is done about it and which test checks
+it, and says how to report a problem. Droplock has not been reviewed by an outside security
+firm.
+
 ## How it works
+
+[docs/FORMAT.md](docs/FORMAT.md) describes the storage exactly. If Droplock is ever gone,
+`tools/recover.py`, a separate short program in Python, can still restore a folder with its
+password or recovery key.
 
 A protected folder contains a hidden `.droplock` directory:
 
@@ -132,21 +149,36 @@ Needs Rust, the Visual Studio C++ build tools, and LLVM (for `libclang`).
 
 ```
 cargo test
-cargo build --release
+tools\release.cmd
 ```
+
+The program is `dist\Droplock.exe`. The same source and tools give the same file, byte for
+byte. Use this script for a program you give to others: `cargo build --release` works too,
+but its result contains paths of your computer, including your Windows user name.
+
+`tools\release.cmd --no-default-features` leaves out the virtual drive. That build needs no
+LLVM and contains nothing of WinFsp. It matters for the license: WinFsp is free for open
+source programs, while others need a commercial license from its author. The licenses of all
+included software are in `assets/licenses.txt` and in the settings.
 
 Folders locked by the first version (format 1) still open, and become format 2 when they
 are locked again. The first version cannot open format 2.
 
-The program is `target/release/droplock.exe`. The virtual drive tests are skipped if
-WinFsp is not installed.
+Some tests need WinFsp, or Python with `argon2-cffi` and `cryptography`, and are skipped
+without them. Set `DROPLOCK_NEEDS_EVERYTHING=1` to make them fail instead.
+`tests/powercut.rs` cuts the power of a simulated disk at hundreds of moments; set
+`DROPLOCK_POWER_CUTS=20` for a longer run.
 
 | File | Purpose |
 |---|---|
 | `src/crypto.rs` | Keys, password derivation, chunk encryption |
 | `src/strength.rs` | Judging and suggesting passwords |
 | `src/tree.rs`, `src/blob.rs` | The encrypted index and file contents |
-| `src/vault.rs` | Protecting and unprotecting folders, crash safety |
-| `src/vfs.rs` | The virtual drive |
+| `src/vault.rs` | Protecting, unprotecting and checking folders, crash safety |
+| `src/vfs.rs`, `src/vfs_none.rs` | The virtual drive, and its stand-in for builds without it |
+| `src/settings.rs` | Settings, and the last seen version of each folder |
 | `src/platform.rs` | Windows functions |
 | `src/app.rs` | The window |
+| `src/main.rs` | Starting, choosing how to draw, reporting internal errors |
+| `docs/FORMAT.md`, `tools/recover.py` | The storage format and an independent reader |
+| `tools/release.cmd` | Building the program to give to others |
