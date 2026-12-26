@@ -1,0 +1,1246 @@
+//! The window. Every page is one variant of [`Page`]; slow work runs in a
+//! thread that hands back the next page.
+
+use droplock::crypto::{Kdf, RecoveryKey};
+use droplock::error::{Error, human};
+use droplock::platform;
+use droplock::settings::Settings;
+use droplock::vault::{self, Header, Progress, Report, State, Vault};
+use droplock::vfs::{self, Mounted};
+use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Layout, RichText, Stroke, Ui, vec2};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+const ACCENT: Color32 = Color32::from_rgb(22, 116, 130);
+const WINFSP_URL: &str = "https://winfsp.dev/rel/";
+
+type Secret = Zeroizing<String>;
+type NextPage = Box<dyn FnOnce() -> Page + Send>;
+
+enum Page {
+    Login { password: Secret, failed: bool },
+    Home,
+    Protect(ProtectForm),
+    /// Shows the recovery key before anything is encrypted.
+    SaveKey { form: ProtectForm, key: Arc<RecoveryKey>, text: Secret, saved: bool, error: Option<String> },
+    Unlock(UnlockForm),
+    NewPassword(NewPasswordForm),
+    /// The new recovery key after a password change.
+    ShowKey { folder: PathBuf, text: Secret, error: Option<String> },
+    Busy(Job),
+    Drive { drive: Mounted, folder: PathBuf, open_files: Vec<String>, checked: Instant, confirm: bool, error: Option<String> },
+    Unlocked { vault: Box<Vault>, report: Report, ask: bool },
+    /// Some files are protected and some are not.
+    Partial { vault: Box<Vault>, message: String, problems: Vec<(PathBuf, String)> },
+    Message(Message),
+    Settings(SettingsForm),
+}
+
+struct ProtectForm {
+    folder: PathBuf,
+    password: Secret,
+    repeat: Secret,
+    hint: String,
+    show: bool,
+    recovery: bool,
+    scan: Pending<Result<ScanInfo, String>>,
+}
+
+struct ScanInfo {
+    files: usize,
+    bytes: u64,
+    links: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Drive,
+    Temporary,
+    Complete,
+    AddNew,
+}
+
+struct UnlockForm {
+    folder: PathBuf,
+    header: Header,
+    secret: Secret,
+    show: bool,
+    use_recovery: bool,
+    show_hint: bool,
+    mode: Mode,
+    new_files: Pending<Result<ScanInfo, String>>,
+    error: Option<String>,
+}
+
+struct NewPasswordForm {
+    vault: Box<Vault>,
+    password: Secret,
+    repeat: Secret,
+    hint: String,
+    show: bool,
+    new_key: bool,
+}
+
+#[derive(Default)]
+struct Message {
+    title: String,
+    good: bool,
+    text: String,
+    details: Vec<String>,
+    folder: Option<PathBuf>,
+}
+
+struct SettingsForm {
+    menu: bool,
+    login: Secret,
+    note: Option<String>,
+}
+
+struct Job {
+    title: &'static str,
+    progress: Arc<Progress>,
+    next: Receiver<NextPage>,
+    started: Instant,
+    stoppable: bool,
+}
+
+/// A value computed in the background.
+enum Pending<T> {
+    Waiting(Receiver<T>),
+    Ready(T),
+}
+
+impl<T> Pending<T> {
+    fn get(&mut self) -> Option<&T> {
+        if let Pending::Waiting(rx) = self
+            && let Ok(v) = rx.try_recv()
+        {
+            *self = Pending::Ready(v);
+        }
+        if let Pending::Ready(v) = self { Some(v) } else { None }
+    }
+}
+
+pub struct App {
+    page: Page,
+    settings: Settings,
+    recent: Vec<(PathBuf, &'static str)>,
+    /// The folder to open first.
+    start: Option<PathBuf>,
+    /// Close the window once the current job has ended well.
+    exit_when_done: bool,
+    may_close: bool,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, folder: Option<PathBuf>) -> Self {
+        style(&cc.egui_ctx);
+        let settings = Settings::load();
+        // Started from inside a protected folder: that is the one to open.
+        let own = own_folder().filter(|f| f.join(vault::VAULT_DIR).is_dir());
+        let mut app = App {
+            page: Page::Home,
+            settings,
+            recent: Vec::new(),
+            start: folder.or(own),
+            exit_when_done: false,
+            may_close: false,
+        };
+        if app.settings.has_login() {
+            app.page = Page::Login { password: Secret::default(), failed: false };
+        } else {
+            app.open_start(&cc.egui_ctx);
+        }
+        app
+    }
+
+    fn open_start(&mut self, ctx: &egui::Context) {
+        let page = self.start.take().map_or(Page::Home, |f| open_folder(ctx, &f));
+        self.go(page);
+    }
+
+    fn refresh_recent(&mut self) {
+        let status = |p: &Path| match vault::inspect(p) {
+            _ if !p.is_dir() => "Not found",
+            Ok(Some(h)) => match h.state {
+                State::Locked => "Protected",
+                State::Open => "Unlocked",
+                State::Busy => "Not finished",
+            },
+            Ok(None) => "Not protected",
+            Err(_) => "Damaged",
+        };
+        self.recent = self.settings.recent.iter().map(|p| (p.clone(), status(p))).collect();
+    }
+
+    fn go(&mut self, page: Page) {
+        if matches!(page, Page::Home) {
+            self.refresh_recent();
+        }
+        self.page = page;
+    }
+
+    fn remember(&mut self, folder: &Path) {
+        self.settings.remember(folder);
+        let _ = self.settings.save();
+    }
+
+    /// Decides what closing the window means for the current page.
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if self.may_close || !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        match &mut self.page {
+            Page::Busy(_) => {}
+            Page::Drive { .. } => {
+                self.exit_when_done = true;
+                self.close_drive(ctx, false);
+            }
+            Page::Unlocked { ask, .. } => *ask = true,
+            _ => return,
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    }
+
+    fn close_drive(&mut self, ctx: &egui::Context, force: bool) {
+        let Page::Drive { drive, confirm, open_files, .. } = &mut self.page else { return };
+        *open_files = drive.open_files();
+        if !open_files.is_empty() && !force {
+            *confirm = true;
+            return;
+        }
+        let Page::Drive { drive, folder, .. } = std::mem::replace(&mut self.page, Page::Home) else { return };
+        self.page = run(ctx, "Closing the drive", false, move |_| match drive.close() {
+            Ok((_, None)) => done("Protected", "The drive is closed. All changes are saved and encrypted.", Some(folder)),
+            Ok((_, Some(e))) => {
+                failed("The drive is closed, but the last changes were not saved", &e.to_string(), Some(folder))
+            }
+            Err((drive, e)) => Page::Drive {
+                drive,
+                folder,
+                open_files: Vec::new(),
+                checked: Instant::now(),
+                confirm: false,
+                error: Some(format!("The drive was kept open because saving failed. {e}")),
+            },
+        });
+    }
+}
+
+// --- Work ------------------------------------------------------------------
+
+fn run(
+    ctx: &egui::Context,
+    title: &'static str,
+    stoppable: bool,
+    work: impl FnOnce(&Progress) -> Page + Send + 'static,
+) -> Page {
+    let progress = Arc::new(Progress::default());
+    let (tx, next) = channel::<NextPage>();
+    let (ctx, shared) = (ctx.clone(), progress.clone());
+    std::thread::spawn(move || {
+        let page = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&shared)))
+            .unwrap_or_else(|_| {
+                failed(
+                    "Something went wrong",
+                    "Droplock ran into an internal error. Your files are safe: open the folder again to finish or undo.",
+                    None,
+                )
+            });
+        let _ = tx.send(Box::new(move || page));
+        ctx.request_repaint();
+    });
+    Page::Busy(Job { title, progress, next, started: Instant::now(), stoppable })
+}
+
+fn background<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> Pending<T> {
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+        ctx.request_repaint();
+    });
+    Pending::Waiting(rx)
+}
+
+fn count_files(ctx: &egui::Context, folder: &Path) -> Pending<Result<ScanInfo, String>> {
+    let folder = folder.to_owned();
+    background(ctx, move || {
+        vault::scan(&folder)
+            .map(|s| ScanInfo { files: s.count(), bytes: s.bytes(), links: s.links() })
+            .map_err(|e| e.to_string())
+    })
+}
+
+/// A program cannot delete itself while it runs.
+fn leftover(folder: &Path) -> &'static str {
+    if own_folder().is_some_and(|f| f == folder) { " You can delete Droplock.exe from it now." } else { "" }
+}
+
+fn own_folder() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(Path::to_owned)
+}
+
+fn open_folder(ctx: &egui::Context, folder: &Path) -> Page {
+    let failed = |text: &str| failed("This folder cannot be used", text, None);
+    let real = match std::fs::canonicalize(folder) {
+        Ok(p) if p.is_dir() => p,
+        Ok(_) => return failed("Choose a folder, not a file."),
+        Err(e) => return failed(&format!("{}: {e}", folder.display())),
+    };
+    let folder = platform::display_path(&real);
+    match vault::inspect(&folder) {
+        Err(e) => failed(&e.to_string()),
+        Ok(None) => match platform::refuse_reason(&real) {
+            Some(why) => failed(why),
+            None => Page::Protect(ProtectForm {
+                scan: count_files(ctx, &folder),
+                folder,
+                password: Secret::default(),
+                repeat: Secret::default(),
+                hint: String::new(),
+                show: false,
+                recovery: true,
+            }),
+        },
+        Ok(Some(header)) => Page::Unlock(UnlockForm {
+            new_files: count_files(ctx, &folder),
+            folder,
+            header,
+            secret: Secret::default(),
+            show: false,
+            use_recovery: false,
+            show_hint: false,
+            mode: if vfs::available() { Mode::Drive } else { Mode::Temporary },
+            error: None,
+        }),
+    }
+}
+
+fn done(title: &str, text: &str, folder: Option<PathBuf>) -> Page {
+    Page::Message(Message { title: title.into(), good: true, text: text.into(), folder, ..Default::default() })
+}
+
+fn failed(title: &str, text: &str, folder: Option<PathBuf>) -> Page {
+    Page::Message(Message { title: title.into(), good: false, text: text.into(), folder, ..Default::default() })
+}
+
+/// Encrypts what is readable in the folder and turns the result into a page.
+/// `fresh` means the vault was just created, so it can be dropped on failure.
+/// Otherwise it holds the user's password and recovery key and must stay.
+fn lock_page(mut vault: Box<Vault>, fresh: bool, progress: &Progress) -> Page {
+    let folder = vault.folder();
+    match vault.lock(progress) {
+        Ok(report) if report.problems.is_empty() => Page::Message(Message {
+            title: "Protected".into(),
+            good: true,
+            text: format!("{} files ({}) are encrypted.", report.files, human(report.bytes)),
+            details: report.notes,
+            folder: Some(folder),
+        }),
+        Ok(report) => Page::Partial {
+            vault,
+            message: format!("{} files are encrypted, but these are still readable:", report.files),
+            problems: report.problems,
+        },
+        Err(e) if fresh && vault.totals().0 == 0 => {
+            // Nothing was encrypted, so there is nothing to keep.
+            let details = match &e {
+                Error::InUse(files) => files.iter().map(|f| f.display().to_string()).collect(),
+                _ => Vec::new(),
+            };
+            let _ = vault.remove();
+            let title = if matches!(e, Error::Cancelled) { "Stopped" } else { "The folder was not protected" };
+            Page::Message(Message {
+                title: title.into(),
+                good: false,
+                text: format!("{e} Your files are as they were."),
+                details,
+                folder: Some(folder),
+            })
+        }
+        // Nothing has changed since the folder was unlocked.
+        Err(e) if vault.header.state == State::Open => {
+            let report = Report { notes: vec![e.to_string()], problems: in_use(&e), ..Report::default() };
+            Page::Unlocked { vault, report, ask: false }
+        }
+        Err(e) => partial(vault, &e),
+    }
+}
+
+fn in_use(e: &Error) -> Vec<(PathBuf, String)> {
+    match e {
+        Error::InUse(files) => files.iter().map(|f| (f.clone(), "open in another program".into())).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn partial(vault: Box<Vault>, e: &Error) -> Page {
+    let problems = in_use(e);
+    let message = format!("{e} {} files are encrypted; the others in this folder are readable.", vault.totals().0);
+    Page::Partial { vault, message, problems }
+}
+
+fn unlock_page(mut vault: Box<Vault>, complete: bool, progress: &Progress) -> Page {
+    let folder = vault.folder();
+    match vault.unlock(progress) {
+        Ok(report) if !report.problems.is_empty() => Page::Partial {
+            vault,
+            message: format!("{} files were restored. These could not be, and are still kept encrypted:", report.files),
+            problems: report.problems,
+        },
+        Ok(report) if complete => match vault.remove() {
+            Ok(()) => Page::Message(Message {
+                title: "Unlocked for good".into(),
+                good: true,
+                text: format!("{} files are back in the folder. It is no longer protected.{}", report.files, leftover(&folder)),
+                details: report.notes,
+                folder: Some(folder),
+            }),
+            Err(e) => failed("Your files are back, but the cleanup did not finish", &e.to_string(), Some(folder)),
+        },
+        Ok(report) => Page::Unlocked { vault, report, ask: false },
+        Err(e) => partial(vault, &e),
+    }
+}
+
+fn mount_page(vault: Box<Vault>) -> Page {
+    let folder = vault.folder();
+    let Some(letter) = platform::free_letters().first().copied() else {
+        return failed("The virtual drive could not be opened", "Every drive letter is in use.", Some(folder));
+    };
+    match Mounted::new(*vault, letter) {
+        Ok(drive) => {
+            platform::shell_open(drive.root());
+            Page::Drive {
+                drive,
+                folder,
+                open_files: Vec::new(),
+                checked: Instant::now(),
+                confirm: false,
+                error: None,
+            }
+        }
+        Err(e) => failed("The folder is still protected", &e.to_string(), Some(folder)),
+    }
+}
+
+// --- Pages -----------------------------------------------------------------
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_close(&ctx);
+
+        if let Page::Busy(job) = &mut self.page
+            && let Ok(next) = job.next.try_recv()
+        {
+            let page = next();
+            let folder = match &page {
+                Page::Message(m) => m.folder.clone(),
+                Page::Drive { folder, .. } => Some(folder.clone()),
+                Page::Unlocked { vault, .. } | Page::Partial { vault, .. } => Some(vault.folder()),
+                _ => None,
+            };
+            if let Some(folder) = folder {
+                self.remember(&folder);
+            }
+            if self.exit_when_done && matches!(&page, Page::Message(m) if m.good) {
+                self.may_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            self.exit_when_done = false;
+            self.go(page);
+        }
+
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
+        if let Some(path) = dropped
+            && matches!(self.page, Page::Home | Page::Protect(_) | Page::Unlock(_) | Page::Message(_))
+        {
+            self.page = open_folder(&ctx, &path);
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(ui.visuals().panel_fill).inner_margin(24.0))
+            .show(ui, |ui| {
+                self.top_bar(ui);
+                ui.add_space(16.0);
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.page_ui(ui, &ctx));
+            });
+    }
+}
+
+impl App {
+    fn top_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let back = matches!(
+                self.page,
+                Page::Protect(_) | Page::SaveKey { .. } | Page::Unlock(_) | Page::NewPassword(_) | Page::Message(_) | Page::Settings(_)
+            );
+            if back && ui.button("← Back").clicked() {
+                self.go(Page::Home);
+            }
+            ui.label(RichText::new("Droplock").size(20.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if matches!(self.page, Page::Home) && ui.button("Settings").clicked() {
+                    self.page = Page::Settings(SettingsForm {
+                        menu: platform::context_menu().is_some(),
+                        login: Secret::default(),
+                        note: None,
+                    });
+                }
+            });
+        });
+    }
+
+    fn page_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        // Pages that move forward consume their state, so take it out first.
+        match std::mem::replace(&mut self.page, Page::Home) {
+            Page::Login { password, failed } => self.login(ui, password, failed),
+            Page::Home => self.home(ui, ctx),
+            Page::Protect(form) => self.page = protect(ui, ctx, form, &self.settings),
+            Page::SaveKey { form, key, text, saved, error } => {
+                self.page = save_key(ui, ctx, form, key, text, saved, error, &self.settings)
+            }
+            Page::Unlock(form) => self.page = unlock(ui, ctx, form),
+            Page::NewPassword(form) => self.page = new_password(ui, ctx, form),
+            Page::ShowKey { folder, text, mut error } => {
+                heading(ui, "Your new recovery key");
+                ui.label("The old recovery key no longer works. Store this one somewhere safe.");
+                key_box(ui, ctx, &text, &folder, &mut error);
+                if primary(ui, true, "Done").clicked() {
+                    self.page = done("Password changed", "The folder is still protected.", Some(folder));
+                } else {
+                    self.page = Page::ShowKey { folder, text, error };
+                }
+            }
+            Page::Busy(job) => {
+                busy(ui, ctx, &job);
+                self.page = Page::Busy(job);
+            }
+            page @ Page::Drive { .. } => {
+                self.page = page;
+                self.drive(ui, ctx);
+            }
+            Page::Unlocked { vault, report, ask } => self.unlocked(ui, ctx, vault, report, ask),
+            Page::Partial { vault, message, problems } => {
+                heading(ui, "This folder is only partly protected");
+                ui.label(&message);
+                problem_list(ui, problems.iter().map(|(p, why)| format!("{}: {why}", p.display())));
+                ui.add_space(12.0);
+                ui.label("You can finish protecting it, or take everything out again. Nothing has been lost.");
+                ui.add_space(8.0);
+                let finish = primary(ui, true, "Finish protecting").clicked();
+                let undo = secondary(ui, "Decrypt everything").clicked();
+                let leave = secondary(ui, "Leave it for now").clicked();
+                self.page = if finish {
+                    run(ctx, "Encrypting", true, move |p| lock_page(vault, false, p))
+                } else if undo {
+                    run(ctx, "Decrypting", true, move |p| unlock_page(vault, true, p))
+                } else if leave {
+                    drop(vault);
+                    self.refresh_recent();
+                    Page::Home
+                } else {
+                    Page::Partial { vault, message, problems }
+                };
+            }
+            Page::Message(m) => {
+                let color = if m.good { good(ui) } else { bad(ui) };
+                ui.label(RichText::new(&m.title).size(24.0).strong().color(color));
+                ui.add_space(8.0);
+                if let Some(f) = &m.folder {
+                    folder_label(ui, f);
+                }
+                ui.label(&m.text);
+                problem_list(ui, m.details.iter().cloned());
+                ui.add_space(16.0);
+                if primary(ui, true, "Done").clicked() {
+                    self.go(Page::Home);
+                } else {
+                    self.page = Page::Message(m);
+                }
+            }
+            Page::Settings(form) => self.settings_page(ui, form),
+        }
+    }
+
+    fn login(&mut self, ui: &mut Ui, mut password: Secret, mut failed: bool) {
+        heading(ui, "Enter the password for Droplock");
+        let enter = password_field(ui, "Password", &mut password, false);
+        if failed {
+            ui.colored_label(bad(ui), "That password is not correct.");
+        }
+        ui.add_space(8.0);
+        if primary(ui, !password.is_empty(), "Continue").clicked() || enter {
+            if self.settings.check_login(&password) {
+                let ctx = ui.ctx().clone();
+                return self.open_start(&ctx);
+            }
+            failed = true;
+            password = Secret::default();
+        }
+        self.page = Page::Login { password, failed };
+    }
+
+    fn home(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let stroke = if hovering { Stroke::new(2.0, ACCENT) } else { ui.visuals().widgets.inactive.bg_stroke };
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(stroke)
+            .corner_radius(12)
+            .inner_margin(28.0)
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Drop a folder here").size(22.0).strong());
+                    ui.label("Lock it with a password, or unlock one that is already protected.");
+                    ui.add_space(12.0);
+                    if primary(ui, true, "Choose a folder…").clicked()
+                        && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.page = open_folder(ctx, &folder);
+                    }
+                });
+            });
+
+        if let Some(own) = own_folder()
+            && std::fs::canonicalize(&own).is_ok_and(|p| platform::refuse_reason(&p).is_none())
+        {
+            ui.add_space(8.0);
+            let name = own.file_name().map_or(own.display().to_string(), |n| n.to_string_lossy().into_owned());
+            if ui.link(format!("Use the folder Droplock is in ({name})")).clicked() {
+                self.page = open_folder(ctx, &own);
+            }
+        }
+
+        if self.recent.is_empty() {
+            return;
+        }
+        ui.add_space(20.0);
+        ui.label(RichText::new("Recent folders").strong());
+        let mut forget = None;
+        for (path, status) in &self.recent {
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .corner_radius(8)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("×").on_hover_text("Remove from this list").clicked() {
+                                forget = Some(path.clone());
+                            }
+                            if *status != "Not found" && ui.button("Open").clicked() {
+                                self.page = open_folder(ctx, path);
+                            }
+                            let color = match *status {
+                                "Protected" => good(ui),
+                                "Unlocked" | "Not finished" | "Damaged" => bad(ui),
+                                _ => ui.visuals().weak_text_color(),
+                            };
+                            ui.colored_label(color, *status);
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                let name = path.file_name().map_or(path.as_os_str(), |n| n).to_string_lossy();
+                                ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+                                ui.add(egui::Label::new(RichText::new(path.display().to_string()).weak()).truncate());
+                            });
+                        });
+                    });
+                });
+        }
+        if let Some(path) = forget {
+            self.settings.recent.retain(|p| *p != path);
+            let _ = self.settings.save();
+            self.refresh_recent();
+        }
+    }
+
+    fn drive(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let Page::Drive { drive, folder, open_files, checked, confirm, error } = &mut self.page else { return };
+        if checked.elapsed() > Duration::from_secs(1) {
+            *open_files = drive.open_files();
+            *checked = Instant::now();
+            if let Some(e) = drive.error() {
+                *error = Some(format!("Recent changes could not be saved yet. {e}"));
+            } else {
+                *error = None;
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        heading(ui, &format!("Open as drive {}", drive.root().trim_end_matches('\\')));
+        folder_label(ui, folder);
+        ui.label(
+            "Work with your files on this drive. Everything you save there is encrypted before it reaches the disk. \
+             Closing this window locks the folder again.",
+        );
+        if let Some(e) = error {
+            ui.add_space(8.0);
+            ui.colored_label(bad(ui), e.as_str());
+        }
+        ui.add_space(16.0);
+        let root = drive.root();
+        let mut action = None;
+        if *confirm && !open_files.is_empty() {
+            ui.colored_label(bad(ui), "These files are still open in other programs. Unsaved work in them will be lost:");
+            problem_list(ui, open_files.iter().cloned());
+            ui.add_space(8.0);
+            if primary(ui, true, "Close anyway").clicked() {
+                action = Some(true);
+            }
+            if secondary(ui, "Keep the drive open").clicked() {
+                *confirm = false;
+                self.exit_when_done = false;
+            }
+        } else {
+            *confirm = false;
+            if primary(ui, true, "Close and lock").clicked() {
+                action = Some(false);
+            }
+            if secondary(ui, "Show the drive").clicked() {
+                platform::shell_open(&root);
+            }
+        }
+        if let Some(force) = action {
+            self.close_drive(ctx, force);
+        }
+    }
+
+    fn unlocked(&mut self, ui: &mut Ui, ctx: &egui::Context, vault: Box<Vault>, report: Report, mut ask: bool) {
+        let folder = vault.folder();
+        heading(ui, "Temporarily unlocked");
+        folder_label(ui, &folder);
+        ui.label("The files are readable by anyone who uses this computer until you protect the folder again.");
+        for note in &report.notes {
+            ui.add_space(6.0);
+            ui.label(note);
+        }
+        problem_list(ui, report.problems.iter().map(|(p, why)| format!("{}: {why}", p.display())));
+        ui.add_space(16.0);
+        let mut leave = false;
+        let mut lock = false;
+        let mut end = false;
+        if ask {
+            ui.colored_label(bad(ui), "Protect the folder again before closing?");
+            ui.add_space(8.0);
+            lock = primary(ui, true, "Protect and close").clicked();
+            leave = secondary(ui, "Close and leave it unlocked").clicked();
+            if secondary(ui, "Do not close").clicked() {
+                ask = false;
+            }
+            self.exit_when_done |= lock;
+        } else {
+            lock |= primary(ui, true, "Protect again").clicked();
+            if secondary(ui, "Show the folder").clicked() {
+                platform::shell_open(&folder);
+            }
+            end = secondary(ui, "Remove protection").clicked();
+        }
+        self.page = if lock {
+            run(ctx, "Encrypting", true, move |p| lock_page(vault, false, p))
+        } else if end {
+            run(ctx, "Finishing", false, move |_| match vault.remove() {
+                Ok(()) => {
+                    let text = format!("The folder is no longer protected.{}", leftover(&folder));
+                    done("Unlocked for good", &text, Some(folder))
+                }
+                Err(e) => failed("The protection was not removed", &e.to_string(), Some(folder)),
+            })
+        } else {
+            if leave {
+                self.may_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Page::Unlocked { vault, report, ask }
+        };
+    }
+
+    fn settings_page(&mut self, ui: &mut Ui, mut form: SettingsForm) {
+        heading(ui, "Settings");
+        ui.label(RichText::new("For folders you protect from now on").strong());
+        let o = &mut self.settings.options;
+        let before = *o;
+        ui.checkbox(&mut o.shred, "Overwrite the readable originals before deleting them");
+        note(ui, "Defeats undelete tools on hard disks. SSDs and USB sticks may still keep hidden old copies.");
+        ui.checkbox(&mut o.place_program, "Put a copy of Droplock in the folder");
+        note(ui, "So that it can be unlocked on any Windows computer.");
+        ui.checkbox(&mut o.sign, "Show a padlock on the folder's icon");
+        ui.checkbox(&mut o.guard, "Block deletion of the encrypted data");
+        note(ui, "Only on internal NTFS drives. It prevents accidents; an administrator can still delete it.");
+        let changed = *o != before;
+
+        ui.add_space(14.0);
+        ui.label(RichText::new("Explorer").strong());
+        if ui.checkbox(&mut form.menu, "Add Droplock to the right-click menu of folders").changed() {
+            let exe = std::env::current_exe().ok();
+            let result = platform::set_context_menu(if form.menu { exe.as_deref() } else { None });
+            form.note = result.err().map(|e| format!("The menu could not be changed: {e}"));
+            form.menu = platform::context_menu().is_some();
+        }
+        if let (Some(menu), Ok(exe)) = (platform::context_menu(), std::env::current_exe())
+            && menu != platform::context_menu_command(&exe)
+        {
+            note(ui, "The menu starts another copy of Droplock. Turn it off and on to use this one.");
+        }
+
+        ui.add_space(14.0);
+        ui.label(RichText::new("Password for opening Droplock").strong());
+        note(ui, "Keeps others from using this window. Your folders are protected by their own passwords, not by this one.");
+        let mut login_changed = false;
+        if self.settings.has_login() {
+            if ui.button("Remove this password").clicked() {
+                let _ = self.settings.set_login(None);
+                login_changed = true;
+            }
+        } else {
+            password_field(ui, "New password for Droplock", &mut form.login, false);
+            if ui.add_enabled(!form.login.is_empty(), egui::Button::new("Set password")).clicked() {
+                form.note = self.settings.set_login(Some(&form.login)).err().map(|e| e.to_string());
+                form.login = Secret::default();
+                login_changed = true;
+            }
+        }
+        if (changed || login_changed) && let Err(e) = self.settings.save() {
+            form.note = Some(format!("The settings could not be saved: {e}"));
+        }
+
+        ui.add_space(14.0);
+        ui.label(RichText::new("Virtual drive").strong());
+        winfsp_status(ui);
+        if let Some(n) = &form.note {
+            ui.add_space(8.0);
+            ui.colored_label(bad(ui), n);
+        }
+        ui.add_space(14.0);
+        note(ui, &format!("Droplock {}", env!("CARGO_PKG_VERSION")));
+        self.page = Page::Settings(form);
+    }
+}
+
+fn winfsp_status(ui: &mut Ui) {
+    if vfs::available() {
+        note(ui, "Ready: WinFsp is installed.");
+    } else {
+        note(ui, "Needs the free WinFsp driver. Restart Droplock after installing it.");
+        if ui.link("Get WinFsp").clicked() {
+            platform::shell_open(WINFSP_URL);
+        }
+    }
+}
+
+fn password_pair(ui: &mut Ui, password: &mut Secret, repeat: &mut Secret, show: &mut bool, hint: &mut String) -> bool {
+    password_field(ui, "Password", password, *show);
+    password_field(ui, "Repeat the password", repeat, *show);
+    ui.checkbox(show, "Show the password");
+    let matches = password == repeat;
+    if !repeat.is_empty() && !matches {
+        ui.colored_label(bad(ui), "The passwords are not the same.");
+    } else if password.chars().count() < 12 {
+        note(ui, "The encryption is only as strong as the password. Use at least 12 characters, or four random words.");
+    }
+    ui.add_space(10.0);
+    text_field(ui, "Password hint (optional)", hint);
+    note(ui, "Anyone who opens this folder can read the hint.");
+    ui.add_space(6.0);
+    matches && !password.is_empty()
+}
+
+fn protect(ui: &mut Ui, ctx: &egui::Context, mut form: ProtectForm, settings: &Settings) -> Page {
+    heading(ui, "Protect this folder");
+    folder_label(ui, &form.folder);
+    let mut scan_ok = false;
+    match form.scan.get() {
+        None => {
+            ui.weak("Counting files…");
+        }
+        Some(Err(e)) => {
+            ui.colored_label(bad(ui), e);
+        }
+        Some(Ok(s)) => {
+            scan_ok = true;
+            ui.weak(format!("{} files, {}", s.files, human(s.bytes)));
+            if s.links > 0 {
+                note(ui, &format!("{} link(s) to other places will be left as they are.", s.links));
+            }
+        }
+    }
+    ui.add_space(12.0);
+    let ok = password_pair(ui, &mut form.password, &mut form.repeat, &mut form.show, &mut form.hint);
+    ui.checkbox(&mut form.recovery, "Create a recovery key");
+    note(
+        ui,
+        if form.recovery {
+            "A code to keep on paper. It opens the folder if you forget the password."
+        } else {
+            "Without it, a forgotten password means the files are lost forever. Nobody can recover them."
+        },
+    );
+    ui.add_space(12.0);
+    if !primary(ui, ok && scan_ok, "Protect").clicked() {
+        return Page::Protect(form);
+    }
+    if form.recovery {
+        let key = RecoveryKey::generate();
+        let text = key.format();
+        return Page::SaveKey { form, key: Arc::new(key), text, saved: false, error: None };
+    }
+    start_protect(ctx, form, None, settings)
+}
+
+fn start_protect(ctx: &egui::Context, form: ProtectForm, key: Option<Arc<RecoveryKey>>, settings: &Settings) -> Page {
+    let options = settings.options;
+    run(ctx, "Encrypting", true, move |p| {
+        match Vault::create(&form.folder, &form.password, &form.hint, key.as_deref(), options, Kdf::DEFAULT) {
+            Ok(v) => lock_page(Box::new(v), true, p),
+            Err(e) => failed("The folder was not protected", &e.to_string(), Some(form.folder)),
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_key(
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    form: ProtectForm,
+    key: Arc<RecoveryKey>,
+    text: Secret,
+    mut saved: bool,
+    mut error: Option<String>,
+    settings: &Settings,
+) -> Page {
+    heading(ui, "Save your recovery key");
+    ui.label(
+        "If you forget the password, this key is the only way back to your files. \
+         It is shown only now. Droplock does not keep it or send it anywhere.",
+    );
+    key_box(ui, ctx, &text, &form.folder, &mut error);
+    ui.checkbox(&mut saved, "I have stored the key somewhere safe");
+    ui.add_space(12.0);
+    if primary(ui, saved, "Protect now").clicked() {
+        return start_protect(ctx, form, Some(key), settings);
+    }
+    Page::SaveKey { form, key, text, saved, error }
+}
+
+fn key_box(ui: &mut Ui, ctx: &egui::Context, text: &Secret, folder: &Path, error: &mut Option<String>) {
+    ui.add_space(12.0);
+    egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(8).inner_margin(16.0).show(ui, |ui| {
+        let (a, b) = text.split_at(20);
+        ui.add(egui::Label::new(RichText::new(format!("{a}\n{b}")).strong().font(FontId::monospace(20.0))).selectable(true));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Copy").clicked() {
+                ctx.copy_text(text.to_string());
+            }
+            if ui.button("Save as a file…").clicked() {
+                *error = save_key_file(text, folder).err();
+            }
+        });
+    });
+    if let Some(e) = error {
+        ui.colored_label(bad(ui), e.as_str());
+    }
+    ui.add_space(12.0);
+}
+
+fn save_key_file(text: &Secret, folder: &Path) -> Result<(), String> {
+    let name = folder.file_name().map_or("drive".into(), |n| n.to_string_lossy());
+    let Some(file) = rfd::FileDialog::new()
+        .set_file_name(format!("Droplock recovery key for {name}.txt"))
+        .add_filter("Text", &["txt"])
+        .save_file()
+    else {
+        return Ok(());
+    };
+    if file.starts_with(folder) {
+        return Err("Save the key outside the folder. Inside, it would be locked away with the files.".into());
+    }
+    let body = Zeroizing::new(format!(
+        "Droplock recovery key\r\n\r\nFolder: {}\r\nKey:    {}\r\n\r\n\
+         Anyone who has this key can open the folder. Keep it away from this computer.\r\n",
+        folder.display(),
+        text.as_str()
+    ));
+    std::fs::write(&file, body.as_bytes()).map_err(|e| format!("The file could not be saved: {e}"))
+}
+
+fn unlock(ui: &mut Ui, ctx: &egui::Context, mut form: UnlockForm) -> Page {
+    let state = form.header.state;
+    heading(
+        ui,
+        match state {
+            State::Locked => "Unlock this folder",
+            State::Open => "This folder is temporarily unlocked",
+            State::Busy => "Protecting or unlocking was not finished",
+        },
+    );
+    folder_label(ui, &form.folder);
+    match state {
+        State::Locked => {}
+        State::Open => drop(ui.label("Enter its password to protect it again.")),
+        State::Busy => drop(ui.label("Nothing is lost. Enter the password to finish or undo.")),
+    }
+    ui.add_space(12.0);
+    let label = if form.use_recovery { "Recovery key" } else { "Password" };
+    let enter = password_field(ui, label, &mut form.secret, form.show || form.use_recovery);
+    if !form.use_recovery {
+        ui.checkbox(&mut form.show, "Show the password");
+        if !form.header.hint.is_empty() {
+            if form.show_hint {
+                ui.label(format!("Hint: {}", form.header.hint));
+            } else if ui.link("Show the hint").clicked() {
+                form.show_hint = true;
+            }
+        }
+    }
+    if form.header.has_recovery() {
+        let text = if form.use_recovery { "Use the password" } else { "Forgot the password? Use the recovery key" };
+        if ui.link(text).clicked() {
+            form.use_recovery = !form.use_recovery;
+            form.secret = Secret::default();
+            form.error = None;
+        }
+    }
+
+    if state == State::Locked && !form.use_recovery {
+        ui.add_space(14.0);
+        ui.label(RichText::new("How to open it").strong());
+        let drive = vfs::available();
+        ui.add_enabled_ui(drive, |ui| {
+            ui.radio_value(&mut form.mode, Mode::Drive, "Virtual drive");
+        });
+        note(ui, "The files stay encrypted on disk and appear as a drive. It locks itself when you close Droplock.");
+        if !drive {
+            winfsp_status(ui);
+        }
+        ui.radio_value(&mut form.mode, Mode::Temporary, "Temporary");
+        note(ui, "Decrypts the files into the folder. Protect them again with one click.");
+        ui.radio_value(&mut form.mode, Mode::Complete, "Complete");
+        note(ui, "Decrypts the files and removes the protection.");
+        if let Some(Ok(s)) = form.new_files.get()
+            && s.files > 0
+        {
+            ui.colored_label(bad(ui), format!("{} new file(s) in this folder are not protected.", s.files));
+            ui.radio_value(&mut form.mode, Mode::AddNew, "Protect the new files too");
+        }
+    }
+    if let Some(e) = &form.error {
+        ui.add_space(8.0);
+        ui.colored_label(bad(ui), e);
+    }
+    ui.add_space(14.0);
+    let button = match state {
+        _ if form.use_recovery => "Continue",
+        State::Locked if form.mode == Mode::AddNew => "Protect",
+        State::Locked => "Unlock",
+        _ => "Continue",
+    };
+    let ready = !form.secret.is_empty();
+    let go = (primary(ui, ready, button).clicked() || enter) && ready;
+    let change = !form.use_recovery && ui.link("Change the password instead").clicked();
+    if change && !ready {
+        form.error = Some("Enter the current password first.".into());
+    }
+    if !(go || change && ready) {
+        return Page::Unlock(form);
+    }
+
+    let parsed = if form.use_recovery { RecoveryKey::parse(&form.secret) } else { None };
+    if form.use_recovery && parsed.is_none() {
+        form.error = Some("A recovery key has 32 letters and digits. Check for typing mistakes.".into());
+        return Page::Unlock(form);
+    }
+    run(ctx, "Opening", true, move |p| {
+        let opened = match &parsed {
+            Some(key) => Vault::open_with_recovery(&form.folder, key),
+            None => Vault::open(&form.folder, &form.secret),
+        };
+        let vault = match opened {
+            Ok(v) => Box::new(v),
+            Err(e) => {
+                form.error = Some(e.to_string());
+                if matches!(e, Error::WrongPassword) {
+                    form.secret = Secret::default();
+                }
+                return Page::Unlock(form);
+            }
+        };
+        if change || form.use_recovery {
+            return Page::NewPassword(NewPasswordForm {
+                hint: vault.header.hint.clone(),
+                vault,
+                password: Secret::default(),
+                repeat: Secret::default(),
+                show: false,
+                new_key: false,
+            });
+        }
+        match state {
+            State::Open => Page::Unlocked { vault, report: Report::default(), ask: false },
+            State::Busy => {
+                let n = vault.totals().0;
+                let message = format!("{n} files are encrypted at the moment.");
+                Page::Partial { vault, message, problems: Vec::new() }
+            }
+            State::Locked => match form.mode {
+                Mode::Drive => mount_page(vault),
+                Mode::Temporary => unlock_page(vault, false, p),
+                Mode::Complete => unlock_page(vault, true, p),
+                Mode::AddNew => lock_page(vault, false, p),
+            },
+        }
+    })
+}
+
+fn new_password(ui: &mut Ui, ctx: &egui::Context, mut form: NewPasswordForm) -> Page {
+    heading(ui, "Choose a new password");
+    folder_label(ui, &form.vault.folder());
+    ui.add_space(12.0);
+    let ok = password_pair(ui, &mut form.password, &mut form.repeat, &mut form.show, &mut form.hint);
+    ui.checkbox(&mut form.new_key, "Create a new recovery key");
+    note(ui, "The previous recovery key stops working. Do this if someone else may have seen it.");
+    ui.add_space(12.0);
+    if !primary(ui, ok, "Change the password").clicked() {
+        return Page::NewPassword(form);
+    }
+    run(ctx, "Changing the password", false, move |_| {
+        let folder = form.vault.folder();
+        let key = form.new_key.then(RecoveryKey::generate);
+        match form.vault.change_password(&form.password, &form.hint, key.as_ref()) {
+            Err(e) => failed("The password was not changed", &e.to_string(), Some(folder)),
+            Ok(()) => match key {
+                Some(k) => Page::ShowKey { folder, text: k.format(), error: None },
+                None => done("Password changed", "The new password works from now on.", Some(folder)),
+            },
+        }
+    })
+}
+
+fn busy(ui: &mut Ui, ctx: &egui::Context, job: &Job) {
+    ctx.request_repaint_after(Duration::from_millis(100));
+    let p = &job.progress;
+    let load = |v: &std::sync::atomic::AtomicU64| v.load(Relaxed);
+    let (files, total_files) = (load(&p.done_files), load(&p.total_files));
+    let (bytes, total) = (load(&p.done_bytes), load(&p.total_bytes));
+    heading(ui, &format!("{}…", job.title));
+    if total_files == 0 {
+        ui.spinner();
+        return;
+    }
+    let part = if total > 0 { bytes as f32 / total as f32 } else { files as f32 / total_files as f32 };
+    ui.add(egui::ProgressBar::new(part.min(1.0)).desired_height(10.0).fill(ACCENT));
+    ui.add_space(4.0);
+    ui.label(format!("{files} of {total_files} files, {} of {}", human(bytes), human(total)));
+    let seconds = job.started.elapsed().as_secs_f64();
+    if seconds > 2.0 {
+        ui.weak(format!("{} per second", human((bytes as f64 / seconds) as u64)));
+    }
+    ui.add_space(12.0);
+    if p.cancel.load(Relaxed) {
+        ui.weak("Stopping…");
+    } else if job.stoppable && secondary(ui, "Stop").clicked() {
+        p.cancel.store(true, Relaxed);
+    }
+}
+
+// --- Building blocks -------------------------------------------------------
+
+fn style(ctx: &egui::Context) {
+    // Windows' own fonts cover far more languages than the built-in ones.
+    let mut fonts = egui::FontDefinitions::default();
+    let dir = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
+    for (i, file) in ["segoeui.ttf", "msyh.ttc", "malgun.ttf"].into_iter().enumerate() {
+        if let Ok(bytes) = std::fs::read(dir.join(file)) {
+            fonts.font_data.insert(file.into(), Arc::new(egui::FontData::from_owned(bytes)));
+            let family = fonts.families.entry(egui::FontFamily::Proportional).or_default();
+            family.insert(i.min(family.len()), file.into());
+        }
+    }
+    ctx.set_fonts(fonts);
+    for theme in [egui::Theme::Light, egui::Theme::Dark] {
+        ctx.style_mut_of(theme, |s| {
+            use egui::TextStyle::*;
+            s.text_styles.insert(Body, FontId::proportional(15.0));
+            s.text_styles.insert(Button, FontId::proportional(15.0));
+            s.text_styles.insert(Small, FontId::proportional(13.0));
+            s.spacing.item_spacing = vec2(8.0, 6.0);
+            s.spacing.button_padding = vec2(12.0, 6.0);
+            s.spacing.interact_size.y = 30.0;
+            s.spacing.scroll.floating_allocated_width = 12.0; // Keeps the bar off the fields.
+            s.visuals.selection.bg_fill = ACCENT.gamma_multiply(if theme == egui::Theme::Dark { 1.0 } else { 0.35 });
+            s.visuals.hyperlink_color =
+                if theme == egui::Theme::Dark { Color32::from_rgb(110, 200, 214) } else { ACCENT };
+            let dark = theme == egui::Theme::Dark;
+            s.visuals.weak_text_color = Some(Color32::from_gray(if dark { 172 } else { 88 }));
+            s.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(if dark { 226 } else { 32 });
+            let w = &mut s.visuals.widgets;
+            for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open, &mut w.noninteractive] {
+                v.corner_radius = CornerRadius::same(6);
+            }
+        });
+    }
+}
+
+fn good(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode { Color32::from_rgb(120, 205, 150) } else { Color32::from_rgb(24, 118, 62) }
+}
+
+fn bad(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode { Color32::from_rgb(245, 150, 125) } else { Color32::from_rgb(180, 50, 25) }
+}
+
+fn heading(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(24.0).strong());
+    ui.add_space(6.0);
+}
+
+fn folder_label(ui: &mut Ui, folder: &Path) {
+    let text = folder.display().to_string();
+    ui.add(egui::Label::new(RichText::new(&text).weak()).truncate()).on_hover_text(text);
+}
+
+fn note(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).small().weak());
+}
+
+fn primary(ui: &mut Ui, enabled: bool, text: &str) -> egui::Response {
+    let button = egui::Button::new(RichText::new(text).strong().color(Color32::WHITE))
+        .fill(ACCENT);
+    ui.add_enabled_ui(enabled, |ui| ui.add_sized(vec2(200.0, 38.0), button)).inner
+}
+
+fn secondary(ui: &mut Ui, text: &str) -> egui::Response {
+    ui.add_sized(vec2(200.0, 34.0), egui::Button::new(text))
+}
+
+/// A labelled one-line password field. Returns true when Enter was pressed.
+fn password_field(ui: &mut Ui, label: &str, value: &mut Secret, show: bool) -> bool {
+    let id = ui.label(label).id;
+    let edit = egui::TextEdit::singleline(&mut **value).password(!show).desired_width(f32::INFINITY).margin(vec2(8.0, 7.0));
+    let r = ui.add(edit).labelled_by(id);
+    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
+fn text_field(ui: &mut Ui, label: &str, value: &mut String) {
+    let id = ui.label(label).id;
+    ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY).margin(vec2(8.0, 7.0))).labelled_by(id);
+}
+
+fn problem_list(ui: &mut Ui, items: impl Iterator<Item = String>) {
+    const SHOWN: usize = 50;
+    let items: Vec<String> = items.collect();
+    if items.is_empty() {
+        return;
+    }
+    ui.add_space(8.0);
+    for item in items.iter().take(SHOWN) {
+        ui.label(RichText::new(format!("• {item}")).small());
+    }
+    if items.len() > SHOWN {
+        note(ui, &format!("and {} more", items.len() - SHOWN));
+    }
+}

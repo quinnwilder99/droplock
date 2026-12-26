@@ -1,0 +1,20 @@
+fn main() {
+    println!("cargo:rerun-if-changed=assets/droplock.ico");
+    println!("cargo:rerun-if-changed=build.rs");
+    // Load WinFsp only when a virtual drive is opened, so that Droplock also
+    // starts on computers that do not have it.
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let dll = if arch == "aarch64" { "winfsp-a64.dll" } else { "winfsp-x64.dll" };
+    println!("cargo:rustc-link-lib=dylib=delayimp");
+    println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}");
+    println!("cargo:rustc-link-arg=/IGNORE:4199"); // Test programs that do not use it.
+    // Look for system libraries only in System32. A program that runs from
+    // USB sticks must not pick up a DLL that somebody placed next to it.
+    println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
+
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon("assets/droplock.ico");
+    res.set("ProductName", "Droplock");
+    res.set("FileDescription", "Droplock - folder encryption");
+    res.compile().expect("the Windows SDK resource compiler is required");
+}

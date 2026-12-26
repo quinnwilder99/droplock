@@ -1,0 +1,3 @@
+# Include the C runtime, so that the one .exe runs on any computer.
+[target.'cfg(target_env = "msvc")']
+rustflags = ["-C", "target-feature=+crt-static"]

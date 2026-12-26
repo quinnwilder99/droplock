@@ -1,0 +1,1073 @@
+//! A vault is the hidden `.droplock` directory inside a protected folder.
+//!
+//! ```text
+//! .droplock/
+//!   vault.json      wrapped keys, password hint (public, contains no secrets)
+//!   vault.bak       copy of vault.json
+//!   index           encrypted directory tree
+//!   index.bak       copy of index
+//!   data/ab/ab12…   encrypted file contents
+//!   trash/, tmp/    only used while working
+//! ```
+//!
+//! The rule that keeps data safe: at every moment, each file exists completely
+//! either as plaintext or as a flushed and verified encrypted copy that a
+//! flushed index refers to. An original is removed only after that, and an
+//! encrypted copy is removed only after the plaintext is flushed. Pulling the
+//! plug at any point leaves a folder that can be finished or undone.
+
+use crate::blob;
+use crate::crypto::{Kdf, Key, RecoveryKey, hex, random, unhex};
+use crate::error::{Context, Error, Result};
+use crate::platform;
+use crate::tree::{ATTR_READONLY, FileData, Kind, Meta, NodeId, ROOT, Tree};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+pub const VAULT_DIR: &str = ".droplock";
+pub const PROGRAM: &str = "Droplock.exe";
+const SIGN_FILE: &str = "desktop.ini";
+const SIGN_MARK: &str = "[Droplock]";
+const INDEX_MAGIC: &[u8] = b"DLIX\x01";
+const FOLDER_ICON: &[u8] = include_bytes!("../assets/folder.ico");
+/// Space kept free so that the index can always be written.
+const MARGIN: u64 = 32 * 1024 * 1024;
+
+// --- Header ----------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Locked,
+    /// Temporarily unlocked: the files are out, the password is remembered.
+    Open,
+    /// Work was started and not finished.
+    Busy,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Header {
+    format: String,
+    version: u32,
+    id: String,
+    pub state: State,
+    pub hint: String,
+    kdf: Kdf,
+    salt: String,
+    password_slot: String,
+    recovery_slot: Option<String>,
+    pub options: Options,
+    /// Whether we created these, and so may remove them again.
+    placed_program: bool,
+    folder_attrs: Option<u32>,
+}
+
+/// How a folder is protected. Chosen when it is locked and then kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    /// Overwrite originals before deleting them.
+    pub shred: bool,
+    /// Copy Droplock into the folder so it can be opened anywhere.
+    pub place_program: bool,
+    /// Show a padlock icon on the folder.
+    pub sign: bool,
+    /// Stop the encrypted data from being deleted by accident.
+    pub guard: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { shred: true, place_program: true, sign: true, guard: true }
+    }
+}
+
+impl Header {
+    fn slot_aad(&self, slot: &str) -> Vec<u8> {
+        let k = &self.kdf;
+        let (m, t, p) = (k.memory_kib, k.passes, k.lanes);
+        format!("droplock/v1/{slot}/{}/{m}/{t}/{p}/{}", self.id, self.salt).into_bytes()
+    }
+
+    fn load(dir: &Path) -> Result<Header> {
+        let read = |name| -> Option<Header> {
+            let h: Header = serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()?;
+            (h.format == "droplock").then_some(h)
+        };
+        let h = read("vault.json")
+            .or_else(|| read("vault.bak"))
+            .ok_or_else(|| Error::Damaged("vault.json is missing or unreadable".into()))?;
+        if h.version != 1 {
+            return Err(Error::Other("This folder was protected by a newer version of Droplock.".into()));
+        }
+        Ok(h)
+    }
+
+    fn save(&self, dir: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self).expect("the header always serializes");
+        for name in ["vault.json", "vault.bak"] {
+            write_atomic(&dir.join(name), &bytes).context(|| format!("write {name}"))?;
+        }
+        Ok(())
+    }
+
+    fn wrap_password(&mut self, password: &str, master: &Key) -> Result<()> {
+        self.salt = hex(&random::<16>());
+        let kek = self.kdf.derive(password, &unhex(&self.salt).expect("just encoded"))?;
+        self.password_slot = hex(&master_seal(&kek, &self.slot_aad("password"), master));
+        Ok(())
+    }
+
+    fn wrap_recovery(&mut self, key: Option<&RecoveryKey>, master: &Key) {
+        self.recovery_slot = key.map(|k| {
+            let kek = k.wrapping_key(self.id.as_bytes());
+            hex(&master_seal(&kek, format!("droplock/v1/recovery/{}", self.id).as_bytes(), master))
+        });
+    }
+}
+
+fn master_seal(kek: &Key, aad: &[u8], master: &Key) -> Vec<u8> {
+    kek.seal(aad, master.bytes())
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("new");
+    let mut f = File::create(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    platform::move_replace(&tmp, path)
+}
+
+/// What can be learned about a folder without its password.
+pub fn inspect(folder: &Path) -> Result<Option<Header>> {
+    let dir = folder.join(VAULT_DIR);
+    if !dir.is_dir() { Ok(None) } else { Header::load(&dir).map(Some) }
+}
+
+impl Header {
+    pub fn has_recovery(&self) -> bool {
+        self.recovery_slot.is_some()
+    }
+}
+
+// --- Progress and results --------------------------------------------------
+
+/// Shared with the window while work is running.
+#[derive(Default)]
+pub struct Progress {
+    pub total_bytes: AtomicU64,
+    pub done_bytes: AtomicU64,
+    pub total_files: AtomicU64,
+    pub done_files: AtomicU64,
+    pub cancel: AtomicBool,
+}
+
+impl Progress {
+    fn begin(&self, files: u64, bytes: u64) {
+        self.done_bytes.store(0, Relaxed);
+        self.done_files.store(0, Relaxed);
+        self.total_bytes.store(bytes, Relaxed);
+        self.total_files.store(files, Relaxed);
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.cancel.load(Relaxed) { Err(io::Error::other(Cancelled)) } else { Ok(()) }
+    }
+
+    fn tick(&self, bytes: u64) -> io::Result<()> {
+        self.done_bytes.fetch_add(bytes, Relaxed);
+        self.check()
+    }
+}
+
+#[derive(Debug)]
+struct Cancelled;
+impl std::error::Error for Cancelled {}
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stopped")
+    }
+}
+
+fn is_cancel(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<Cancelled>())
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub files: u64,
+    pub bytes: u64,
+    /// Files that could not be processed and stayed as they were.
+    pub problems: Vec<(PathBuf, String)>,
+    /// Things worth knowing that are not failures.
+    pub notes: Vec<String>,
+}
+
+// --- Scanning --------------------------------------------------------------
+
+#[derive(Debug)]
+struct FoundFile {
+    path: PathBuf,
+    parts: Vec<String>,
+    size: u64,
+    meta: Meta,
+}
+
+#[derive(Debug, Default)]
+pub struct Scan {
+    files: Vec<FoundFile>,
+    dirs: Vec<(PathBuf, Vec<String>, Meta)>,
+    links: Vec<PathBuf>,
+    problems: Vec<(PathBuf, String)>,
+}
+
+impl Scan {
+    pub fn count(&self) -> usize {
+        self.files.len()
+    }
+    pub fn bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+    /// Links are left alone: following them would encrypt files elsewhere.
+    pub fn links(&self) -> usize {
+        self.links.len()
+    }
+}
+
+fn is_our_sign(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|s| s.contains(SIGN_MARK))
+}
+
+/// Lists everything in `folder` that is not protected yet.
+pub fn scan(folder: &Path) -> Result<Scan> {
+    let root = canonical(folder)?;
+    let running = std::env::current_exe().and_then(fs::canonicalize).ok();
+    let mut scan = Scan::default();
+    let mut stack = vec![(root.clone(), Vec::<String>::new())];
+    while let Some((dir, parts)) = stack.pop() {
+        let entries = fs::read_dir(&dir).context(|| format!("read {}", platform::display_path(&dir).display()))?;
+        let mut names = HashSet::new();
+        for entry in entries {
+            let entry = entry.context(|| format!("read {}", platform::display_path(&dir).display()))?;
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                scan.problems.push((path, "its name is not valid text".into()));
+                continue;
+            };
+            let is = |other: &str| name.eq_ignore_ascii_case(other);
+            if is(VAULT_DIR) {
+                if parts.is_empty() {
+                    continue;
+                }
+                return Err(Error::Other(format!(
+                    "{} is already protected. Unlock it completely before protecting the folder around it.",
+                    platform::display_path(&dir).display()
+                )));
+            }
+            let at_root = parts.is_empty();
+            if at_root && (is(PROGRAM) || (is(SIGN_FILE) && is_our_sign(&path))) {
+                continue;
+            }
+            // Windows' own directories at the top of a drive.
+            if at_root && root.parent().is_none() && (is("System Volume Information") || is("$RECYCLE.BIN")) {
+                continue;
+            }
+            if running.as_deref() == Some(&path) {
+                continue;
+            }
+            let md = match entry.metadata() {
+                Ok(md) => md,
+                Err(e) => {
+                    scan.problems.push((path, e.to_string()));
+                    continue;
+                }
+            };
+            if md.file_type().is_symlink() {
+                scan.links.push(path);
+                continue;
+            }
+            if !crate::tree::is_safe_name(&name) || !names.insert(crate::tree::fold(&name)) {
+                scan.problems.push((path, "its name cannot be stored safely".into()));
+                continue;
+            }
+            let mut parts = parts.clone();
+            parts.push(name);
+            let meta = platform::meta(&md);
+            if md.is_dir() {
+                scan.dirs.push((path.clone(), parts.clone(), meta));
+                stack.push((path, parts));
+            } else {
+                scan.files.push(FoundFile { path, parts, size: md.file_size(), meta });
+            }
+        }
+    }
+    Ok(scan)
+}
+
+fn canonical(folder: &Path) -> Result<PathBuf> {
+    fs::canonicalize(folder).context(|| format!("open {}", folder.display()))
+}
+
+// --- Vault -----------------------------------------------------------------
+
+pub struct Vault {
+    root: PathBuf,
+    pub(crate) dir: PathBuf,
+    pub header: Header,
+    pub(crate) master: Key,
+    pub(crate) tree: Tree,
+    /// The main index was unreadable and its backup is in use.
+    pub from_backup: bool,
+    guarded: bool,
+    _lock: File,
+}
+
+impl std::fmt::Debug for Vault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Vault").field("root", &self.root).finish_non_exhaustive()
+    }
+}
+
+/// Holds the vault against other Droplock processes while it is open.
+fn take_lock(dir: &Path) -> Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(dir.join("lock"))
+        .map_err(|e| match e.raw_os_error() {
+            Some(32) => Error::AlreadyOpen,
+            _ => Error::Io { what: "open the protected folder for writing".into(), source: e },
+        })
+}
+
+impl Vault {
+    /// Prepares a folder for protection. Does not touch its files yet.
+    pub fn create(
+        folder: &Path,
+        password: &str,
+        hint: &str,
+        recovery: Option<&RecoveryKey>,
+        options: Options,
+        kdf: Kdf,
+    ) -> Result<Vault> {
+        let root = canonical(folder)?;
+        if !root.is_dir() {
+            return Err(Error::Other("Choose a folder, not a file.".into()));
+        }
+        if let Some(why) = platform::refuse_reason(&root) {
+            return Err(Error::Other(why.into()));
+        }
+        if password.is_empty() {
+            return Err(Error::Other("Enter a password.".into()));
+        }
+        if root.components().any(|c| c.as_os_str().eq_ignore_ascii_case(VAULT_DIR)) {
+            return Err(Error::Other("This folder holds the encrypted data of a protected folder.".into()));
+        }
+        let master = Key::generate();
+        let mut header = Header {
+            format: "droplock".into(),
+            version: 1,
+            id: hex(&random::<16>()),
+            state: State::Busy,
+            hint: hint.trim().to_owned(),
+            kdf,
+            salt: String::new(),
+            password_slot: String::new(),
+            recovery_slot: None,
+            options,
+            placed_program: false,
+            folder_attrs: None,
+        };
+        header.wrap_password(password, &master)?;
+        header.wrap_recovery(recovery, &master);
+
+        let dir = root.join(VAULT_DIR);
+        fs::create_dir(&dir).context(|| "create the protected data folder".into())?;
+        let build = || -> Result<Vault> {
+            let lock = take_lock(&dir)?;
+            platform::set_attrs(&dir, 0x2 | 0x4).context(|| "hide the protected data folder".into())?;
+            let vault = Vault {
+                root: root.clone(),
+                dir: dir.clone(),
+                header,
+                master,
+                tree: Tree::default(),
+                from_backup: false,
+                guarded: false,
+                _lock: lock,
+            };
+            vault.save_index(&vault.tree)?;
+            vault.header.save(&vault.dir)?;
+            Ok(vault)
+        };
+        build().inspect_err(|_| {
+            // Nothing was protected yet, so this holds only our own new files.
+            let _ = fs::remove_dir_all(&dir);
+        })
+    }
+
+    pub fn open(folder: &Path, password: &str) -> Result<Vault> {
+        Self::open_with(folder, |h| {
+            let salt = unhex(&h.salt).ok_or_else(|| Error::Damaged("the salt is unreadable".into()))?;
+            let kek = h.kdf.derive(password, &salt)?;
+            unwrap(&kek, &h.slot_aad("password"), &h.password_slot).ok_or(Error::WrongPassword)
+        })
+    }
+
+    pub fn open_with_recovery(folder: &Path, key: &RecoveryKey) -> Result<Vault> {
+        Self::open_with(folder, |h| {
+            let slot = h.recovery_slot.as_ref().ok_or(Error::WrongRecoveryKey)?;
+            let kek = key.wrapping_key(h.id.as_bytes());
+            unwrap(&kek, format!("droplock/v1/recovery/{}", h.id).as_bytes(), slot)
+                .ok_or(Error::WrongRecoveryKey)
+        })
+    }
+
+    fn open_with(folder: &Path, unlock: impl FnOnce(&Header) -> Result<Key>) -> Result<Vault> {
+        let root = canonical(folder)?;
+        let dir = root.join(VAULT_DIR);
+        let master = unlock(&Header::load(&dir)?)?;
+        let lock = take_lock(&dir)?;
+        // Read again now that nobody else can change it.
+        let header = Header::load(&dir)?;
+        let load = |name: &str| -> Result<Tree> {
+            let bytes = fs::read(dir.join(name)).context(|| format!("read the {name} file"))?;
+            let sealed = bytes
+                .strip_prefix(INDEX_MAGIC)
+                .ok_or_else(|| Error::Damaged(format!("the {name} file is not recognised")))?;
+            let plain = master
+                .derive("index", &[])
+                .open(header.id.as_bytes(), sealed)
+                .ok_or_else(|| Error::Damaged(format!("the {name} file was altered")))?;
+            Tree::from_bytes(&plain)
+        };
+        let (tree, from_backup) = match load("index") {
+            Ok(t) => (t, false),
+            Err(e) => (load("index.bak").map_err(|_| e)?, true),
+        };
+        let guarded = header.options.guard && platform::can_guard(&root);
+        Ok(Vault { root, dir, header, master, tree, from_backup, guarded, _lock: lock })
+    }
+
+    pub fn folder(&self) -> PathBuf {
+        platform::display_path(&self.root)
+    }
+
+    /// Number and size of the files currently encrypted.
+    pub fn totals(&self) -> (u64, u64) {
+        self.tree.totals()
+    }
+
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.dir.join("data")
+    }
+
+    /// Saves the index twice. Returns only when both copies are on disk.
+    pub(crate) fn save_index(&self, tree: &Tree) -> Result<()> {
+        let plain = zeroize::Zeroizing::new(tree.to_bytes());
+        let mut bytes = INDEX_MAGIC.to_vec();
+        bytes.extend(self.master.derive("index", &[]).seal(self.header.id.as_bytes(), &plain));
+        for name in ["index", "index.bak"] {
+            write_atomic(&self.dir.join(name), &bytes).context(|| "save the encrypted index".into())?;
+        }
+        Ok(())
+    }
+
+    fn set_state(&mut self, state: State) -> Result<()> {
+        if self.header.state != state {
+            self.header.state = state;
+            self.header.save(&self.dir)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the vault writable and clears leftovers of interrupted work.
+    pub(crate) fn begin_work(&mut self) -> Result<()> {
+        if self.guarded {
+            platform::set_guard(&self.dir, false).context(|| "unlock the protected data folder".into())?;
+            self.guarded = false;
+        }
+        for name in ["trash", "tmp"] {
+            let dir = self.dir.join(name);
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    destroy(&e.path(), self.header.options.shred);
+                }
+                let _ = fs::remove_dir(&dir);
+            }
+        }
+        // After falling back to the older index, unknown blobs may be the only
+        // copy of newer files, so they are kept.
+        if !self.from_backup {
+            let known: HashSet<String> = self.tree.files().map(|(_, _, f)| hex(&f.blob)).collect();
+            for shard in fs::read_dir(self.data_dir()).into_iter().flatten().flatten() {
+                for e in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
+                    if !e.file_name().to_str().is_some_and(|n| known.contains(n)) {
+                        let _ = fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts protection against deletion back.
+    pub(crate) fn end_work(&mut self) {
+        if self.header.options.guard && !self.guarded && platform::can_guard(&self.root) {
+            self.guarded = platform::set_guard(&self.dir, true).is_ok();
+        }
+    }
+
+    pub(crate) fn delete_blobs(&self, blobs: &[[u8; 16]]) {
+        blobs.par_iter().for_each(|id| {
+            let _ = fs::remove_file(blob::path(&self.data_dir(), id));
+        });
+    }
+
+    /// Changes the password, and the recovery key if a new one is given.
+    /// The data itself does not need to be encrypted again.
+    pub fn change_password(&mut self, password: &str, hint: &str, recovery: Option<&RecoveryKey>) -> Result<()> {
+        if password.is_empty() {
+            return Err(Error::Other("Enter a password.".into()));
+        }
+        let mut header = self.header.clone();
+        header.wrap_password(password, &self.master)?;
+        header.hint = hint.trim().to_owned();
+        if recovery.is_some() {
+            header.wrap_recovery(recovery, &self.master);
+        }
+        let guarded = self.guarded;
+        if guarded {
+            platform::set_guard(&self.dir, false).context(|| "unlock the protected data folder".into())?;
+            self.guarded = false;
+        }
+        let saved = header.save(&self.dir);
+        if saved.is_ok() {
+            self.header = header;
+        }
+        if guarded {
+            self.end_work();
+        }
+        saved
+    }
+
+    // --- Protecting --------------------------------------------------------
+
+    /// Encrypts everything in the folder that is not encrypted yet.
+    pub fn lock(&mut self, progress: &Progress) -> Result<Report> {
+        let scan = scan(&self.root)?;
+        progress.begin(scan.count() as u64, scan.bytes());
+        self.preflight(&scan)?;
+
+        self.begin_work()?;
+        self.set_state(State::Busy)?;
+        let result = self.lock_files(scan, progress).and_then(|report| {
+            if report.problems.is_empty() {
+                self.finish_locked()?;
+            }
+            Ok(report)
+        });
+        self.end_work();
+        result
+    }
+
+    /// Finds problems before anything is changed.
+    fn preflight(&self, scan: &Scan) -> Result<()> {
+        let in_use: Vec<PathBuf> = scan
+            .files
+            .par_iter()
+            .filter(|f| {
+                // 32 and 33 are sharing and lock violations.
+                platform::open_exclusive(&f.path).is_err_and(|e| matches!(e.raw_os_error(), Some(32 | 33)))
+            })
+            .map(|f| platform::display_path(&f.path))
+            .collect();
+        if !in_use.is_empty() {
+            return Err(Error::InUse(in_use));
+        }
+        let largest = scan.files.iter().map(|f| f.size).max().unwrap_or(0);
+        if blob::sealed_len(largest) > u64::from(u32::MAX) && self.is_fat() {
+            return Err(Error::Other(
+                "This drive is formatted as FAT32, which cannot store the encrypted form of a file this close to 4 GB. \
+                 Nothing was changed."
+                    .into(),
+            ));
+        }
+        self.need_space(blob::sealed_len(largest))
+    }
+
+    fn is_fat(&self) -> bool {
+        platform::file_system(&self.root).is_ok_and(|fs| fs.starts_with("FAT"))
+    }
+
+    fn need_space(&self, bytes: u64) -> Result<()> {
+        let free = platform::disk_space(&self.root).context(|| "check free space".into())?.free;
+        let needed = bytes + MARGIN;
+        if free < needed { Err(Error::NoSpace { needed, free }) } else { Ok(()) }
+    }
+
+    /// How much to process before saving the index and removing the sources.
+    fn batch_bytes(&self) -> u64 {
+        let free = platform::disk_space(&self.root).map(|s| s.free).unwrap_or(0);
+        (free.saturating_sub(MARGIN) / 2).min(4 << 30)
+    }
+
+    fn lock_files(&mut self, scan: Scan, progress: &Progress) -> Result<Report> {
+        let mut report = Report { problems: scan.problems, ..Report::default() };
+        if !scan.links.is_empty() {
+            report.notes.push(format!(
+                "{} link(s) to other places were left as they are. Only the link is visible, not what it points to.",
+                scan.links.len()
+            ));
+        }
+        for (path, parts, meta) in &scan.dirs {
+            if let Err(why) = self.ensure_dir(parts, *meta) {
+                report.problems.push((path.clone(), why.into()));
+            }
+        }
+
+        let mut files = scan.files.as_slice();
+        let mut hard_links = 0;
+        while !files.is_empty() {
+            if progress.cancel.load(Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let (batch, rest) = take_batch(files, self.batch_bytes(), |f| f.size);
+            files = rest;
+            let (data_dir, master) = (self.data_dir(), &self.master);
+            let sealed: Vec<io::Result<Sealed>> =
+                batch.par_iter().map(|f| seal_file(&data_dir, master, f, progress)).collect();
+
+            let mut cancelled = false;
+            let mut old_blobs = Vec::new();
+            let mut done = Vec::new();
+            for (file, result) in batch.iter().zip(sealed) {
+                match result.map_err(|e| (is_cancel(&e), e.to_string())).and_then(|s| {
+                    let old = self.put_file(file, &s).map_err(|why| (false, why.to_owned()))?;
+                    Ok((s, old))
+                }) {
+                    Ok((s, old)) => {
+                        old_blobs.extend(old);
+                        done.push((file, s));
+                    }
+                    Err((true, _)) => cancelled = true,
+                    Err((false, why)) => report.problems.push((platform::display_path(&file.path), why)),
+                }
+            }
+            self.save_index(&self.tree)?;
+            self.delete_blobs(&old_blobs);
+
+            // The encrypted copies are safe now; the originals can go.
+            let trash = self.dir.join("trash");
+            fs::create_dir_all(&trash).context(|| "create a work folder".into())?;
+            let shred = self.header.options.shred;
+            let failed: Vec<_> = done
+                .par_iter()
+                .filter_map(|(f, s)| discard_original(&trash, f, s, shred).err().map(|e| (f, e)))
+                .collect();
+            for (f, e) in &failed {
+                report.problems.push((
+                    platform::display_path(&f.path),
+                    format!("it was encrypted, but the readable original could not be removed ({e})"),
+                ));
+            }
+            hard_links += done.iter().filter(|(_, s)| s.links > 1).count();
+            report.files += (done.len() - failed.len()) as u64;
+            report.bytes += done.iter().map(|(_, s)| s.data.size).sum::<u64>();
+            let _ = fs::remove_dir(&trash);
+            if cancelled {
+                return Err(Error::Cancelled);
+            }
+        }
+        if hard_links > 0 {
+            report.notes.push(format!(
+                "{hard_links} file(s) also exist under another name outside this folder (hard links). \
+                 Those other copies are not encrypted."
+            ));
+        }
+        // Deepest first. Directories that still hold something stay.
+        let mut dirs = scan.dirs;
+        dirs.sort_by_key(|(_, parts, _)| std::cmp::Reverse(parts.len()));
+        for (path, _, meta) in &dirs {
+            if meta.attrs & ATTR_READONLY != 0 {
+                let _ = platform::set_attrs(path, 0);
+            }
+            let _ = fs::remove_dir(path);
+        }
+        self.save_index(&self.tree)?;
+        Ok(report)
+    }
+
+    fn ensure_dir(&mut self, parts: &[String], meta: Meta) -> std::result::Result<NodeId, &'static str> {
+        let mut at = ROOT;
+        for (i, name) in parts.iter().enumerate() {
+            let last = i + 1 == parts.len();
+            at = match self.tree.child(at, name) {
+                Some(id) => id,
+                None => self
+                    .tree
+                    .insert(at, name, if last { meta } else { Meta::default() }, Kind::Dir(BTreeMap::new()))
+                    .ok_or("its name is already used by a protected file")?,
+            };
+            if last && let Some(node) = self.tree.get_mut(at) {
+                node.meta = meta;
+            }
+        }
+        if self.tree.get(at).is_some_and(|n| n.is_dir()) {
+            Ok(at)
+        } else {
+            Err("its name is already used by a protected file")
+        }
+    }
+
+    /// Records an encrypted file. A readable file is always the newest version,
+    /// so it replaces an existing entry, whose blob is returned.
+    fn put_file(&mut self, file: &FoundFile, sealed: &Sealed) -> std::result::Result<Option<[u8; 16]>, &'static str> {
+        let (name, parent) = file.parts.split_last().expect("a file has a name");
+        let dir = self.tree.find(parent.iter().map(String::as_str)).ok_or("its folder could not be protected")?;
+        let mut old = None;
+        if let Some(id) = self.tree.child(dir, name) {
+            if self.tree.get(id).is_none_or(|n| n.is_dir()) {
+                return Err("its name is already used by a protected folder");
+            }
+            old = self.tree.remove(id).and_then(|n| n.file().map(|f| f.blob));
+        }
+        self.tree
+            .insert(dir, name, file.meta, Kind::File(sealed.data.clone()))
+            .ok_or("its name cannot be stored safely")?;
+        Ok(old)
+    }
+
+    fn finish_locked(&mut self) -> Result<()> {
+        if self.header.options.place_program {
+            let target = self.root.join(PROGRAM);
+            if !target.exists() && let Ok(exe) = std::env::current_exe() {
+                self.header.placed_program = fs::copy(exe, target).is_ok();
+            }
+        }
+        if self.header.options.sign {
+            let _ = self.place_sign();
+        }
+        self.header.state = State::Locked;
+        self.header.save(&self.dir)?;
+        platform::refresh_icon(&self.root);
+        Ok(())
+    }
+
+    fn place_sign(&mut self) -> io::Result<()> {
+        let ini = self.root.join(SIGN_FILE);
+        if ini.exists() || self.root.parent().is_none() {
+            return Ok(()); // Drives do not support folder icons.
+        }
+        fs::write(self.dir.join("folder.ico"), FOLDER_ICON)?;
+        fs::write(
+            &ini,
+            format!(
+                "[.ShellClassInfo]\r\nIconResource={VAULT_DIR}\\folder.ico,0\r\n\
+                 InfoTip=Protected by Droplock\r\n{SIGN_MARK}\r\nSign=1\r\n"
+            ),
+        )?;
+        platform::set_attrs(&ini, 0x2 | 0x4)?;
+        // Explorer reads desktop.ini only in folders marked read-only.
+        let attrs = platform::get_attrs(&self.root)?;
+        if attrs & ATTR_READONLY == 0 {
+            self.header.folder_attrs = Some(attrs);
+            platform::set_attrs(&self.root, attrs | ATTR_READONLY)?;
+        }
+        Ok(())
+    }
+
+    fn remove_sign(&mut self) {
+        let ini = self.root.join(SIGN_FILE);
+        if is_our_sign(&ini) {
+            let _ = platform::set_attrs(&ini, 0);
+            let _ = fs::remove_file(&ini);
+        }
+        if let Some(attrs) = self.header.folder_attrs.take() {
+            let _ = platform::set_attrs(&self.root, attrs);
+        }
+        platform::refresh_icon(&self.root);
+    }
+
+    // --- Unlocking ---------------------------------------------------------
+
+    /// Decrypts everything back into the folder. The empty vault stays, so the
+    /// folder can be locked again with the same password.
+    pub fn unlock(&mut self, progress: &Progress) -> Result<Report> {
+        let (count, bytes) = self.tree.totals();
+        progress.begin(count, bytes);
+        let largest = self.tree.files().map(|(_, _, f)| f.size).max().unwrap_or(0);
+        self.need_space(largest)?;
+        self.begin_work()?;
+        self.remove_sign();
+        self.set_state(State::Busy)?;
+        let report = self.unlock_files(progress)?;
+        if report.problems.is_empty() {
+            self.set_state(State::Open)?;
+        }
+        Ok(report)
+    }
+
+    fn unlock_files(&mut self, progress: &Progress) -> Result<Report> {
+        let mut report = Report::default();
+        let mut paths: BTreeMap<NodeId, PathBuf> = BTreeMap::from([(ROOT, self.root.clone())]);
+        let dirs = self.tree.dirs();
+        for id in &dirs {
+            let node = self.tree.get(*id).expect("listed above");
+            let parent = paths[&node.parent].clone();
+            let mut path = parent.join(&node.name);
+            if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_dir()) {
+                path = free_name(&parent, &node.name);
+                report.notes.push(renamed_note(&path));
+            }
+            fs::create_dir_all(&path)
+                .context(|| format!("create {}", platform::display_path(&path).display()))?;
+            paths.insert(*id, path);
+        }
+
+        let tmp = self.dir.join("tmp");
+        fs::create_dir_all(&tmp).context(|| "create a work folder".into())?;
+        let mut files: Vec<(NodeId, String, PathBuf, Meta, FileData)> = self
+            .tree
+            .files()
+            .map(|(id, n, f)| (id, n.name.clone(), paths[&n.parent].clone(), n.meta, f.clone()))
+            .collect();
+        files.sort_by_key(|f| f.0);
+        let mut files = files.as_slice();
+        while !files.is_empty() {
+            if progress.cancel.load(Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let (batch, rest) = take_batch(files, self.batch_bytes(), |f| f.4.size);
+            files = rest;
+            let (data_dir, master) = (self.data_dir(), &self.master);
+            let results: Vec<io::Result<Placed>> = batch
+                .par_iter()
+                .map(|(_, name, dir, meta, data)| {
+                    restore_file(&data_dir, master, &tmp, dir, name, meta, data, progress)
+                })
+                .collect();
+            let mut cancelled = false;
+            let mut blobs = Vec::new();
+            for ((id, name, dir, _, data), result) in batch.iter().zip(results) {
+                match result {
+                    Ok(placed) => {
+                        if let Some(path) = placed.renamed {
+                            report.notes.push(renamed_note(&path));
+                        }
+                        if placed.lost_streams {
+                            report.notes.push(format!(
+                                "{name}: extra data attached to this file was dropped because this drive cannot store it."
+                            ));
+                        }
+                        self.tree.remove(*id);
+                        blobs.push(data.blob);
+                        report.files += 1;
+                        report.bytes += data.size;
+                    }
+                    Err(e) if is_cancel(&e) => cancelled = true,
+                    Err(e) => {
+                        report.problems.push((platform::display_path(&dir.join(name)), e.to_string()));
+                    }
+                }
+            }
+            self.save_index(&self.tree)?;
+            self.delete_blobs(&blobs);
+            if cancelled {
+                return Err(Error::Cancelled);
+            }
+        }
+        let _ = fs::remove_dir(&tmp);
+        // Deepest first, so writing children does not touch the parents again.
+        for id in dirs.iter().rev() {
+            let meta = self.tree.get(*id).expect("listed above").meta;
+            let _ = platform::apply_meta(&paths[id], &meta);
+            self.tree.remove(*id); // Fails if a damaged file is still inside.
+        }
+        self.save_index(&self.tree)?;
+        Ok(report)
+    }
+
+    /// Ends protection for good. Only possible once every file is out.
+    pub fn remove(mut self) -> Result<()> {
+        if !self.tree.is_empty() {
+            return Err(Error::Other("Some files are still encrypted, so the protection was kept.".into()));
+        }
+        self.begin_work()?;
+        self.remove_sign();
+        if self.header.placed_program {
+            // Fails if this is the running program, which is fine.
+            let _ = fs::remove_file(self.root.join(PROGRAM));
+        }
+        let dir = self.dir.clone();
+        drop(self); // Releases the lock file.
+        fs::remove_dir_all(&dir).context(|| "remove the empty protected data folder".into())
+    }
+}
+
+fn unwrap(kek: &Key, aad: &[u8], slot: &str) -> Option<Key> {
+    Key::from_slice(&kek.open(aad, &unhex(slot)?)?)
+}
+
+fn renamed_note(path: &Path) -> String {
+    format!(
+        "Restored as {} because a different file already had its name.",
+        platform::display_path(path).display()
+    )
+}
+
+/// Splits off the next files to process: at least one, at most `budget` bytes.
+fn take_batch<T>(files: &[T], budget: u64, size: impl Fn(&T) -> u64) -> (&[T], &[T]) {
+    const MAX_FILES: usize = 10_000;
+    let mut sum = 0u64;
+    let n = files
+        .iter()
+        .take(MAX_FILES)
+        .take_while(|f| {
+            sum += size(f);
+            sum <= budget
+        })
+        .count();
+    files.split_at(n.max(1))
+}
+
+struct Sealed {
+    data: FileData,
+    links: u32,
+    modified: u64,
+}
+
+fn seal_file(data_dir: &Path, master: &Key, file: &FoundFile, progress: &Progress) -> io::Result<Sealed> {
+    progress.check()?;
+    let mut src = platform::open_exclusive(&file.path)?;
+    let modified = src.metadata()?.last_write_time();
+    let streams = platform::read_streams(&file.path)?;
+    let mut data = FileData { streams, ..FileData::empty() };
+    data.size = blob::encrypt(data_dir, master, data.blob, &mut src, |n| progress.tick(n))?;
+    data.valid = data.size;
+    progress.done_files.fetch_add(1, Relaxed);
+    Ok(Sealed { data, links: platform::link_count(&src)?, modified })
+}
+
+/// Moves an original out of sight, makes sure it is still the version that was
+/// encrypted, and deletes it.
+fn discard_original(trash: &Path, file: &FoundFile, sealed: &Sealed, shred: bool) -> io::Result<()> {
+    let target = trash.join(hex(&sealed.data.blob));
+    platform::move_new(&file.path, &target)?;
+    let md = fs::symlink_metadata(&target)?;
+    if md.last_write_time() != sealed.modified || md.file_size() != sealed.data.size {
+        platform::move_new(&target, &file.path)?;
+        return Err(io::Error::other("it was changed by another program meanwhile"));
+    }
+    destroy(&target, shred);
+    if target.exists() { Err(io::Error::other("it could not be deleted")) } else { Ok(()) }
+}
+
+fn destroy(path: &Path, shred: bool) {
+    let _ = platform::set_attrs(path, 0);
+    // Overwriting a hard link would destroy the copy under its other name.
+    let only_name = || File::open(path).and_then(|f| platform::link_count(&f)).is_ok_and(|n| n == 1);
+    if shred && only_name() {
+        let _ = platform::overwrite(path);
+    }
+    let _ = fs::remove_file(path);
+}
+
+struct Placed {
+    renamed: Option<PathBuf>,
+    lost_streams: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_file(
+    data_dir: &Path,
+    master: &Key,
+    tmp_dir: &Path,
+    dir: &Path,
+    name: &str,
+    meta: &Meta,
+    data: &FileData,
+    progress: &Progress,
+) -> io::Result<Placed> {
+    progress.check()?;
+    let tmp = tmp_dir.join(hex(&data.blob));
+    let result = (|| {
+        let mut out = File::create(&tmp)?;
+        blob::decrypt(data_dir, master, data, &mut out, |n| progress.tick(n))?;
+        out.sync_all()?;
+        drop(out);
+        let lost_streams = data.streams.iter().any(|s| platform::write_stream(&tmp, s).is_err());
+        platform::apply_meta(&tmp, meta)?;
+
+        let target = dir.join(name);
+        let renamed = match platform::move_new(&tmp, &target) {
+            Ok(()) => None,
+            // 80 and 183: the name exists already.
+            Err(e) if matches!(e.raw_os_error(), Some(80 | 183)) => {
+                if same_contents(&tmp, &target)? {
+                    // Left over from an interrupted run.
+                    platform::set_attrs(&tmp, 0)?;
+                    fs::remove_file(&tmp)?;
+                    None
+                } else {
+                    let other = free_name(dir, name);
+                    platform::move_new(&tmp, &other)?;
+                    Some(other)
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        // Moving a file sets its archive attribute, so this comes last.
+        platform::set_attrs(renamed.as_ref().unwrap_or(&target), meta.attrs)?;
+        progress.done_files.fetch_add(1, Relaxed);
+        Ok(Placed { renamed, lost_streams })
+    })();
+    if result.is_err() {
+        let _ = platform::set_attrs(&tmp, 0);
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn same_contents(a: &Path, b: &Path) -> io::Result<bool> {
+    use std::io::Read;
+    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+    if !b.metadata()?.is_file() || a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut x, mut y) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// `report.txt` becomes `report (restored).txt`, then `report (restored 2).txt`.
+fn free_name(dir: &Path, name: &str) -> PathBuf {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    (1..)
+        .map(|i| match i {
+            1 => dir.join(format!("{stem} (restored){ext}")),
+            _ => dir.join(format!("{stem} (restored {i}){ext}")),
+        })
+        .find(|p| fs::symlink_metadata(p).is_err())
+        .expect("some name is free")
+}
