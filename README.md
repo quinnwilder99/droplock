@@ -7,6 +7,16 @@ Double-click it again to unlock. There is nothing to install.
 The contents, names and dates of your files are encrypted, not hidden, so reading the
 disk on another computer or as an administrator shows nothing.
 
+## Before the first use
+
+- Droplock is made for 64-bit Windows 10 and 11. So far it has only been tested on Windows 11.
+- Take `Droplock.exe` from the *Releases* page of this repository, if there is one, or
+  [build it](#building).
+- Windows may warn when you start it for the first time, because it is not signed with a paid
+  certificate. [Checking a download](SECURITY.md#checking-a-download) says how to make sure
+  that yours is genuine.
+- Keep a backup of important files, and try Droplock on a folder of copies first.
+
 ## Using it
 
 **Lock.** Copy `Droplock.exe` into the folder and double-click it. Choose a password
@@ -85,9 +95,9 @@ No program is impossible to break. Droplock does not protect against:
   when the program in the folder is a different one.
 - **Copies made elsewhere before or while the folder was open.** Examples are backups,
   cloud version history, Windows shadow copies, thumbnails, the page file, the
-  hibernation file and temporary files of other programs. Overwriting the originals does not reliably clear SSDs and
-  USB sticks, which can keep old copies internally. Encrypting the whole disk with
-  BitLocker closes these gaps.
+  hibernation file and temporary files of other programs. Overwriting the originals does not
+  reliably clear SSDs and USB sticks, which can keep old copies internally. Encrypting the
+  whole disk with BitLocker closes these gaps.
 - **Someone deleting the folder.** On internal NTFS drives Droplock blocks accidental
   deletion of the encrypted data, but an administrator can override that. Keep backups.
 
@@ -167,7 +177,10 @@ are locked again. The first version cannot open format 2.
 Some tests need WinFsp, or Python with `argon2-cffi` and `cryptography`, and are skipped
 without them. Set `DROPLOCK_NEEDS_EVERYTHING=1` to make them fail instead.
 `tests/powercut.rs` cuts the power of a simulated disk at hundreds of moments; set
-`DROPLOCK_POWER_CUTS=20` for a longer run.
+`DROPLOCK_POWER_CUTS=20` for a longer run. Do not end that test or `tests/drive.rs` by force:
+their simulated drives can then stay behind until the computer restarts.
+
+`cargo clean` removes everything that building and testing leave in `target`.
 
 | File | Purpose |
 |---|---|
@@ -180,5 +193,6 @@ without them. Set `DROPLOCK_NEEDS_EVERYTHING=1` to make them fail instead.
 | `src/platform.rs` | Windows functions |
 | `src/app.rs` | The window |
 | `src/main.rs` | Starting, choosing how to draw, reporting internal errors |
+| `tests/` | The tests, and folders locked by earlier versions that must still open |
 | `docs/FORMAT.md`, `tools/recover.py` | The storage format and an independent reader |
 | `tools/release.cmd` | Building the program to give to others |
