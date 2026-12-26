@@ -38,6 +38,9 @@ window where you can drop or choose any folder instead.
 Changing it alone is not enough against someone who also kept a copy of the locked
 folder's `vault.json`; locking again encrypts everything with a new key.
 
+The password for Droplock itself, in the settings, only keeps people from casually using the
+window. Anyone who can use your Windows account can reset it. It is not what locks folders.
+
 **Settings** (under *Other folders*) has the right-click menu for folders, a password for
 Droplock itself, when the virtual drive closes by itself, whether the window is hidden
 from screenshots, and options for the padlock icon, the copy of Droplock in the folder,
@@ -54,12 +57,19 @@ an account on the computer. Changes to the encrypted files and to the settings s
 them are detected and reported. If someone puts an older copy of a locked folder back,
 Droplock warns you on a computer where you have used the newer one.
 
+Being an administrator does not help to open a locked folder. There is no master password
+and no special case for administrators; without the password or the recovery key, the key
+to the files does not exist on the computer. The password is never compared with a stored
+one, so there is no check that a special string or an edited file could skip.
+
 No program is impossible to break. Droplock does not protect against:
 
 - **A weak password.** Each guess costs 512 MB of memory and about a second on an
   ordinary computer, but a guessable password can still be found.
 - **Malware or another person using your account while a folder is open.** Droplock stops
   ordinary programs from reading its memory, but not a keylogger or an administrator.
+  While the *Unlocked* window is open, it keeps the keys for *Lock again*. Close it when
+  you do not need it; locking or closing erases them.
 - **A fake `Droplock.exe`.** Someone who can write to the folder can replace the program
   with one that steals your password. If the folder was out of your hands, open it with
   your own copy: start that, click *Other folders* and choose the folder. It warns you
@@ -107,6 +117,8 @@ A protected folder contains a hidden `.droplock` directory:
 - Contents and index are padded, so that their exact sizes stay private.
 - Links planted inside `.droplock` are refused. System libraries are loaded only from
   `System32`, never from the folder the program is in.
+- Memory is erased when it is freed. The program is written in Rust, built with control
+  flow guard and overflow checks, and tested with randomly damaged and malicious files.
 
 An original is deleted only after its encrypted copy has been written to disk, read
 back and authenticated, and the index that refers to it has been saved.

@@ -1,3 +1,4 @@
 # Include the C runtime, so that the one .exe runs on any computer.
 [target.'cfg(target_env = "msvc")']
-rustflags = ["-C", "target-feature=+crt-static"]
+# Control flow guard makes memory errors in the libraries hard to exploit.
+rustflags = ["-C", "target-feature=+crt-static", "-C", "control-flow-guard"]

@@ -82,6 +82,17 @@ pub fn open_exclusive(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// Reads a whole file, unless it is larger than anything Droplock writes. A
+/// planted giant must not use up the memory.
+pub fn read_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    File::open(path)?.take(max + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "the file is far too large"));
+    }
+    Ok(out)
+}
+
 pub fn meta(md: &fs::Metadata) -> Meta {
     Meta::new(md.file_attributes(), md.creation_time(), md.last_write_time())
 }
@@ -89,6 +100,8 @@ pub fn meta(md: &fs::Metadata) -> Meta {
 pub fn filetime(ft: u64) -> SystemTime {
     // FILETIME counts 100 ns ticks since 1601.
     const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    // Windows itself treats FILETIME as signed; larger values are nonsense.
+    let ft = ft.min(i64::MAX as u64);
     let ticks = |t: u64| Duration::new(t / 10_000_000, (t % 10_000_000) as u32 * 100);
     if ft >= EPOCH_DIFF {
         SystemTime::UNIX_EPOCH + ticks(ft - EPOCH_DIFF)

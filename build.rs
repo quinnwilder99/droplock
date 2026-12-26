@@ -17,6 +17,10 @@ fn main() {
     // Look for system libraries only in System32. A program that runs from
     // USB sticks must not pick up a DLL that somebody placed next to it.
     println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
+    // Let the processor protect return addresses, where it can.
+    if arch == "x86_64" {
+        println!("cargo:rustc-link-arg=/CETCOMPAT");
+    }
 
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/droplock.ico");

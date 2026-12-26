@@ -39,6 +39,9 @@ const SIGN_MARK: &str = "[Droplock]";
 const INDEX_V1: &[u8] = b"DLIX\x01";
 const INDEX_V2: &[u8] = b"DLIX\x02";
 const FOLDER_ICON: &[u8] = include_bytes!("../assets/folder.ico");
+/// Sizes far beyond what Droplock writes, against planted files.
+const MAX_HEADER: u64 = 1024 * 1024;
+const MAX_INDEX: u64 = 1024 * 1024 * 1024;
 /// Space kept free so that the index can always be written.
 const MARGIN: u64 = 32 * 1024 * 1024;
 
@@ -107,7 +110,7 @@ impl Header {
 
     fn load(dir: &Path) -> Result<Header> {
         let read = |name| -> Option<Header> {
-            let h: Header = serde_json::from_slice(&fs::read(dir.join(name)).ok()?).ok()?;
+            let h: Header = serde_json::from_slice(&platform::read_limited(&dir.join(name), MAX_HEADER).ok()?).ok()?;
             (h.format == "droplock").then_some(h)
         };
         let h = read("vault.json")
@@ -332,7 +335,7 @@ impl Scan {
 }
 
 fn is_our_sign(path: &Path) -> bool {
-    fs::read_to_string(path).is_ok_and(|s| s.contains(SIGN_MARK))
+    platform::read_limited(path, MAX_HEADER).is_ok_and(|b| String::from_utf8_lossy(&b).contains(SIGN_MARK))
 }
 
 /// Lists everything in `folder` that is not protected yet.
@@ -556,7 +559,7 @@ impl Vault {
 
         let mut newest_format = false;
         let mut load = |name: &str| -> Result<(u64, Tree)> {
-            let bytes = fs::read(dir.join(name)).context(|| format!("read the {name} file"))?;
+            let bytes = platform::read_limited(&dir.join(name), MAX_INDEX).context(|| format!("read the {name} file"))?;
             let v2 = bytes.starts_with(INDEX_V2);
             let sealed = bytes
                 .strip_prefix(if v2 { INDEX_V2 } else { INDEX_V1 })
@@ -1337,6 +1340,99 @@ mod tests {
             fs::write(tmp.path().join("a"), b"1").unwrap();
             v.lock(&Progress::default()).unwrap();
             assert_eq!(v.unlock(&Progress::default()).unwrap().files, 1);
+        }
+    }
+
+    fn locked(root: &Path, password: &str, secret: &[u8]) -> Vault {
+        let kdf = Kdf { memory_kib: 64, passes: 1, lanes: 1 };
+        let plain = Options { shred: false, place_program: false, sign: false, guard: false };
+        fs::write(root.join("a.txt"), secret).unwrap();
+        let mut v = Vault::create(root, password, "", None, plain, kdf).unwrap();
+        v.lock(&Progress::default()).unwrap();
+        v
+    }
+
+    /// An administrator can write any file. Here one puts parts of a folder
+    /// locked with a known password into the victim's, in every combination.
+    #[test]
+    fn swapping_in_a_known_key_reveals_nothing() {
+        let (victim, attacker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        drop(locked(victim.path(), "secret password", b"victim's secret"));
+        let theirs = locked(attacker.path(), "known", b"bait").header.clone();
+        let dir = victim.path().join(VAULT_DIR);
+        let own = Header::load(&dir).unwrap();
+        for mask in 0u32..256 {
+            let mut h = own.clone();
+            let take = |bit: u32| mask >> bit & 1 == 1;
+            if take(0) {
+                h.id = theirs.id.clone();
+            }
+            if take(1) {
+                h.salt = theirs.salt.clone();
+            }
+            if take(2) {
+                h.password_slot = theirs.password_slot.clone();
+            }
+            if take(3) {
+                h.mac = theirs.mac.clone();
+            }
+            if take(4) {
+                h.state = State::Open;
+            }
+            if take(5) {
+                h.version = 1;
+            }
+            if take(6) {
+                h.recovery_slot = Some(theirs.password_slot.clone());
+            }
+            if take(7) {
+                h.mac = None;
+            }
+            let bytes = serde_json::to_vec(&h).unwrap();
+            for name in ["vault.json", "vault.bak"] {
+                fs::write(dir.join(name), &bytes).unwrap();
+            }
+            for guess in ["known", "", "###################U#UB%U#"] {
+                assert!(Vault::open(victim.path(), guess).is_err(), "combination {mask:08b} opened with {guess:?}");
+            }
+            assert!(Vault::open_with_recovery(victim.path(), &RecoveryKey::generate()).is_err());
+        }
+        // And the attacker's own list of files does not lead to the contents.
+        for name in ["vault.json", "vault.bak", "index", "index.bak"] {
+            fs::copy(attacker.path().join(VAULT_DIR).join(name), dir.join(name)).unwrap();
+        }
+        let mut v = Vault::open(victim.path(), "known").unwrap();
+        let ids: Vec<_> = v.tree.files().map(|(id, ..)| id).collect();
+        let blob = fs::read_dir(dir.join("data")).unwrap().flatten().next().unwrap().path();
+        let blob = fs::read_dir(blob).unwrap().flatten().next().unwrap().file_name();
+        v.tree.get_mut(ids[0]).unwrap().file_mut().unwrap().blob =
+            unhex(blob.to_str().unwrap()).unwrap().try_into().unwrap();
+        v.save_index(&v.tree).unwrap();
+        let _ = v.unlock(&Progress::default());
+        assert!(!victim.path().join("a.txt").exists(), "a file came out under the wrong key");
+    }
+
+    /// A prepared folder with a known password may contain any numbers.
+    #[test]
+    fn absurd_dates_and_sizes_are_survived() {
+        for (created, modified, size) in
+            [(u64::MAX, u64::MAX, None), (1, i64::MAX as u64, None), (0, 1, Some(1 << 60))]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut v = locked(tmp.path(), "pw", b"x");
+            let id = v.tree.files().next().unwrap().0;
+            let node = v.tree.get_mut(id).unwrap();
+            node.meta = Meta::new(u32::MAX, created, modified);
+            if let Some(size) = size {
+                node.file_mut().unwrap().size = size;
+            }
+            v.save_index(&v.tree).unwrap();
+            drop(v);
+            let mut v = Vault::open(tmp.path(), "pw").unwrap();
+            let result = v.unlock(&Progress::default());
+            let failed = result.as_ref().map_or(true, |r| !r.problems.is_empty());
+            assert_eq!(failed, size.is_some(), "{size:?}: {result:?}");
+            assert_eq!(tmp.path().join("a.txt").exists(), size.is_none());
         }
     }
 }

@@ -142,6 +142,10 @@ impl Tree {
         }
         let mut seen = HashSet::from([ROOT]);
         let mut blobs = HashSet::new();
+        let mut total = 0u64;
+        if self.next > NodeId::MAX / 2 {
+            return bad("is inconsistent");
+        }
         let mut stack = vec![ROOT];
         while let Some(id) = stack.pop() {
             match &self.nodes[&id].kind {
@@ -161,7 +165,9 @@ impl Tree {
                 }
                 Kind::File(f) => {
                     let streams_ok = f.streams.iter().all(|s| is_safe_name(&s.name));
-                    if f.valid > f.size || !blobs.insert(f.blob) || !streams_ok {
+                    // No disk holds more, and sums must not overflow.
+                    total = total.saturating_add(f.size);
+                    if total > i64::MAX as u64 / 2 || f.valid > f.size || !blobs.insert(f.blob) || !streams_ok {
                         return bad("has an invalid file entry");
                     }
                 }

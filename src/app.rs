@@ -382,7 +382,7 @@ fn open_folder(ctx: &egui::Context, folder: &Path) -> Page {
 /// Whether the program in the folder differs from this one. It may just be
 /// another version, or somebody may have planted a fake that steals passwords.
 fn other_program(folder: &Path) -> bool {
-    let read = |p: &Path| std::fs::read(p).ok();
+    let read = |p: &Path| platform::read_limited(p, 256 * 1024 * 1024).ok();
     !is_own(folder)
         && read(&folder.join(vault::PROGRAM)).is_some_and(|theirs| {
             std::env::current_exe().ok().and_then(|p| read(&p)).is_some_and(|ours| ours != theirs)
@@ -724,6 +724,13 @@ impl App {
 
     fn login(&mut self, ui: &mut Ui, mut password: Secret, mut failed: bool) {
         heading(ui, "Enter the password for Droplock");
+        if let Some(file) = self.settings.damaged() {
+            ui.colored_label(bad(ui), "Droplock's settings file is damaged, so no password can be checked. To start with new settings, delete this file:");
+            ui.label(file.display().to_string());
+            note(ui, "Your locked folders are not affected. They only need their own passwords.");
+            self.page = Page::Login { password, failed };
+            return;
+        }
         let enter = password_field(ui, "Password", &mut password, false);
         if failed {
             ui.colored_label(bad(ui), "That password is not correct.");
@@ -923,7 +930,7 @@ impl App {
 
         ui.add_space(14.0);
         ui.label(RichText::new("Password for opening Droplock").strong());
-        note(ui, "Keeps others from using this window. Your folders are locked with their own passwords, not by this one.");
+        note(ui, "Keeps others from using this window. Someone who can use your Windows account can reset it. Your folders are locked by their own passwords, not by this one.");
         let mut login_changed = false;
         if self.settings.has_login() {
             if ui.button("Remove this password").clicked() {
@@ -1444,6 +1451,10 @@ fn password_field(ui: &mut Ui, label: &str, value: &mut Secret, show: bool) -> b
     let id = ui.label(label).id;
     let edit = egui::TextEdit::singleline(&mut **value).password(!show).desired_width(f32::INFINITY).margin(vec2(8.0, 7.0));
     let r = ui.add(edit).labelled_by(id);
+    // The undo history would keep every version of the password in memory.
+    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), r.id) {
+        state.clear_undoer();
+    }
     // Ready to type right away, like any password prompt.
     if label == "Password" && ui.memory(|m| m.focused().is_none()) {
         r.request_focus();
