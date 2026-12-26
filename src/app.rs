@@ -4,10 +4,12 @@
 use droplock::crypto::{Kdf, RecoveryKey};
 use droplock::error::{Error, human};
 use droplock::platform;
-use droplock::settings::Settings;
+use droplock::settings::{self, Settings};
+use droplock::strength::{self, Level, Strength};
 use droplock::vault::{self, Header, Progress, Report, State, Vault};
 use droplock::vfs::{self, Mounted};
 use eframe::egui::{self, Align, Color32, CornerRadius, FontId, Layout, RichText, Stroke, Ui, vec2};
+use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -32,7 +34,7 @@ enum Page {
     /// The new recovery key after a password change.
     ShowKey { folder: PathBuf, text: Secret, error: Option<String> },
     Busy(Job),
-    Drive { drive: Mounted, folder: PathBuf, open_files: Vec<String>, checked: Instant, confirm: bool, error: Option<String> },
+    Drive(OpenDrive),
     Unlocked { vault: Box<Vault>, report: Report },
     /// Some files are protected and some are not.
     Partial { vault: Box<Vault>, message: String, problems: Vec<(PathBuf, String)> },
@@ -47,7 +49,37 @@ struct ProtectForm {
     hint: String,
     show: bool,
     recovery: bool,
+    judged: Judged,
     scan: Pending<Result<ScanInfo, String>>,
+}
+
+/// The virtual drive. It is shared with a thread that closes it when the user
+/// walks away and then sends the page to show. This does not rely on the window
+/// because nothing is called while the window is minimized.
+struct OpenDrive {
+    /// Empty once somebody has started closing it.
+    drive: Arc<Mutex<Option<Mounted>>>,
+    next: Receiver<NextPage>,
+    folder: PathBuf,
+    open_files: Vec<String>,
+    checked: Instant,
+    confirm: bool,
+    error: Option<String>,
+    notes: Vec<String>,
+}
+
+/// The last password that was judged. Judging on every frame would be slow.
+#[derive(Default)]
+struct Judged(Option<(Secret, Strength)>);
+
+impl Judged {
+    fn get(&mut self, password: &Secret, folder: &Path) -> &Strength {
+        if self.0.as_ref().is_none_or(|(p, _)| p != password) {
+            let name = folder.file_name().unwrap_or_default().to_string_lossy();
+            self.0 = Some((password.clone(), strength::judge(password, &[&*name, "droplock"])));
+        }
+        &self.0.as_ref().expect("just set").1
+    }
 }
 
 struct ScanInfo {
@@ -73,6 +105,8 @@ struct UnlockForm {
     show_hint: bool,
     mode: Mode,
     new_files: Pending<Result<ScanInfo, String>>,
+    /// The Droplock.exe in the folder is not the one that is running.
+    other_program: bool,
     error: Option<String>,
 }
 
@@ -83,6 +117,7 @@ struct NewPasswordForm {
     hint: String,
     show: bool,
     new_key: bool,
+    judged: Judged,
 }
 
 #[derive(Default)]
@@ -106,6 +141,14 @@ struct Job {
     next: Receiver<NextPage>,
     started: Instant,
     stoppable: bool,
+}
+
+fn window_handle(cc: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    }
 }
 
 /// A value computed in the background.
@@ -134,6 +177,8 @@ pub struct App {
     /// Close the window once the current job has ended well.
     exit_when_done: bool,
     may_close: bool,
+    /// The window handle, for hiding it from screenshots.
+    window: isize,
 }
 
 impl App {
@@ -152,7 +197,9 @@ impl App {
             start: folder.or(own),
             exit_when_done: false,
             may_close: false,
+            window: window_handle(cc),
         };
+        platform::hide_from_capture(app.window, app.settings.hide_window);
         if app.settings.has_login() {
             app.page = Page::Login { password: Secret::default(), failed: false };
         } else {
@@ -199,37 +246,32 @@ impl App {
         }
         match &mut self.page {
             Page::Busy(_) => {}
-            Page::Drive { .. } => {
+            Page::Drive(_) => {
                 self.exit_when_done = true;
                 self.close_drive(ctx, false);
             }
             _ => return,
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            // Show the progress or the question; this also lets `ui` run.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
     }
 
     fn close_drive(&mut self, ctx: &egui::Context, force: bool) {
-        let Page::Drive { drive, confirm, open_files, .. } = &mut self.page else { return };
-        *open_files = drive.open_files();
-        if !open_files.is_empty() && !force {
-            *confirm = true;
+        let Page::Drive(page) = &mut self.page else { return };
+        let mut slot = page.drive.lock();
+        let Some(drive) = slot.as_ref() else { return };
+        page.open_files = drive.open_files();
+        if !page.open_files.is_empty() && !force {
+            page.confirm = true;
             return;
         }
-        let Page::Drive { drive, folder, .. } = std::mem::replace(&mut self.page, Page::Home) else { return };
-        self.page = run(ctx, "Closing the drive", false, move |_| match drive.close() {
-            Ok((_, None)) => done("Locked", "The drive is closed. All changes are saved and encrypted.", Some(folder)),
-            Ok((_, Some(e))) => {
-                failed("The drive is closed, but the last changes were not saved", &e.to_string(), Some(folder))
-            }
-            Err((drive, e)) => Page::Drive {
-                drive,
-                folder,
-                open_files: Vec::new(),
-                checked: Instant::now(),
-                confirm: false,
-                error: Some(format!("The drive was kept open because saving failed. {e}")),
-            },
-        });
+        let Some(drive) = slot.take() else { return };
+        drop(slot);
+        let (folder, notes, then) = (page.folder.clone(), std::mem::take(&mut page.notes), ctx.clone());
+        self.page = run(ctx, "Closing the drive", false, move |_| closed_page(drive, folder, notes, &then));
     }
 }
 
@@ -313,6 +355,7 @@ fn open_folder(ctx: &egui::Context, folder: &Path) -> Page {
             Some(why) => failed(why),
             None => Page::Protect(ProtectForm {
                 scan: count_files(ctx, &folder),
+                judged: Judged::default(),
                 folder,
                 password: Secret::default(),
                 repeat: Secret::default(),
@@ -323,6 +366,7 @@ fn open_folder(ctx: &egui::Context, folder: &Path) -> Page {
         },
         Ok(Some(header)) => Page::Unlock(UnlockForm {
             new_files: count_files(ctx, &folder),
+            other_program: other_program(&folder),
             folder,
             header,
             secret: Secret::default(),
@@ -333,6 +377,16 @@ fn open_folder(ctx: &egui::Context, folder: &Path) -> Page {
             error: None,
         }),
     }
+}
+
+/// Whether the program in the folder differs from this one. It may just be
+/// another version, or somebody may have planted a fake that steals passwords.
+fn other_program(folder: &Path) -> bool {
+    let read = |p: &Path| std::fs::read(p).ok();
+    !is_own(folder)
+        && read(&folder.join(vault::PROGRAM)).is_some_and(|theirs| {
+            std::env::current_exe().ok().and_then(|p| read(&p)).is_some_and(|ours| ours != theirs)
+        })
 }
 
 fn done(title: &str, text: &str, folder: Option<PathBuf>) -> Page {
@@ -348,7 +402,13 @@ fn failed(title: &str, text: &str, folder: Option<PathBuf>) -> Page {
 /// Otherwise it holds the user's password and recovery key and must stay.
 fn lock_page(mut vault: Box<Vault>, fresh: bool, progress: &Progress) -> Page {
     let folder = vault.folder();
-    match vault.lock(progress) {
+    let warnings = std::mem::take(&mut vault.warnings);
+    let result = vault.lock(progress).map(|mut report| {
+        report.notes.splice(0..0, warnings);
+        report
+    });
+    settings::is_older_than_seen(vault.id(), vault.generation());
+    match result {
         Ok(report) if report.problems.is_empty() => Page::Message(Message {
             title: "Locked".into(),
             good: true,
@@ -401,7 +461,13 @@ fn partial(vault: Box<Vault>, e: &Error) -> Page {
 
 fn unlock_page(mut vault: Box<Vault>, complete: bool, progress: &Progress) -> Page {
     let folder = vault.folder();
-    match vault.unlock(progress) {
+    let warnings = std::mem::take(&mut vault.warnings);
+    let result = vault.unlock(progress).map(|mut report| {
+        report.notes.splice(0..0, warnings);
+        report
+    });
+    settings::is_older_than_seen(vault.id(), vault.generation());
+    match result {
         Ok(report) if !report.problems.is_empty() => Page::Partial {
             vault,
             message: format!("{} files were restored. These could not be, and are still kept encrypted:", report.files),
@@ -422,22 +488,76 @@ fn unlock_page(mut vault: Box<Vault>, complete: bool, progress: &Progress) -> Pa
     }
 }
 
-fn mount_page(vault: Box<Vault>) -> Page {
+/// Saves and closes the drive.
+fn closed_page(drive: Mounted, folder: PathBuf, notes: Vec<String>, ctx: &egui::Context) -> Page {
+    match drive.close() {
+        Ok((vault, None)) => {
+            settings::is_older_than_seen(vault.id(), vault.generation());
+            done("Locked", "The drive is closed. All changes are saved and encrypted.", Some(folder))
+        }
+        Ok((_, Some(e))) => {
+            failed("The drive is closed, but the last changes were not saved", &e.to_string(), Some(folder))
+        }
+        Err((drive, e)) => {
+            let error = format!("The drive was kept open because saving failed. {e}");
+            drive_page(drive, folder, notes, Some(error), ctx)
+        }
+    }
+}
+
+fn drive_page(drive: Mounted, folder: PathBuf, notes: Vec<String>, error: Option<String>, ctx: &egui::Context) -> Page {
+    let (tx, next) = channel::<NextPage>();
+    // After a failed attempt, give whatever went wrong some time.
+    let start = Duration::from_secs(if error.is_some() { 60 } else { 1 });
+    let drive = Arc::new(Mutex::new(Some(drive)));
+    let page = OpenDrive {
+        drive: drive.clone(),
+        next,
+        folder: folder.clone(),
+        open_files: Vec::new(),
+        checked: Instant::now(),
+        confirm: false,
+        error,
+        notes: notes.clone(),
+    };
+    let (ctx, settings) = (ctx.clone(), Settings::load());
+    std::thread::spawn(move || {
+        std::thread::sleep(start);
+        let drive = loop {
+            let mut slot = drive.lock();
+            match slot.as_ref() {
+                None => return,
+                // Closing under a program that has a file open would lose work.
+                Some(d) if is_away(&settings) && d.open_files().is_empty() => break slot.take(),
+                Some(_) => {}
+            }
+            drop(slot);
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        if let Some(drive) = drive {
+            let page = closed_page(drive, folder, notes, &ctx);
+            let _ = tx.send(Box::new(move || page));
+            ctx.request_repaint();
+        }
+    });
+    Page::Drive(page)
+}
+
+fn is_away(settings: &Settings) -> bool {
+    let limit = Duration::from_secs(u64::from(settings.idle_minutes) * 60);
+    settings.lock_with_screen && platform::screen_locked() || !limit.is_zero() && platform::idle_time() >= limit
+}
+
+fn mount_page(mut vault: Box<Vault>, ctx: &egui::Context) -> Page {
     let folder = vault.folder();
+    let notes = std::mem::take(&mut vault.warnings);
     let Some(letter) = platform::free_letters().first().copied() else {
         return failed("The virtual drive could not be opened", "Every drive letter is in use.", Some(folder));
     };
     match Mounted::new(*vault, letter) {
         Ok(drive) => {
             platform::shell_open(drive.root());
-            Page::Drive {
-                drive,
-                folder,
-                open_files: Vec::new(),
-                checked: Instant::now(),
-                confirm: false,
-                error: None,
-            }
+            drive_page(drive, folder, notes, None, ctx)
         }
         Err(e) => failed("The folder is still locked", &e.to_string(), Some(folder)),
     }
@@ -446,17 +566,24 @@ fn mount_page(vault: Box<Vault>) -> Page {
 // --- Pages -----------------------------------------------------------------
 
 impl eframe::App for App {
+    /// Unlike `ui`, this is also called when a minimized window is closed.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.handle_close(&ctx);
 
-        if let Page::Busy(job) = &mut self.page
-            && let Ok(next) = job.next.try_recv()
-        {
+        let next = match &self.page {
+            Page::Busy(job) => job.next.try_recv().ok(),
+            Page::Drive(drive) => drive.next.try_recv().ok(),
+            _ => None,
+        };
+        if let Some(next) = next {
             let page = next();
             let folder = match &page {
                 Page::Message(m) => m.folder.clone(),
-                Page::Drive { folder, .. } => Some(folder.clone()),
+                Page::Drive(d) => Some(d.folder.clone()),
                 Page::Unlocked { vault, .. } | Page::Partial { vault, .. } => Some(vault.folder()),
                 _ => None,
             };
@@ -532,7 +659,7 @@ impl App {
             Page::ShowKey { folder, text, mut error } => {
                 heading(ui, "Your new recovery key");
                 ui.label("The old recovery key no longer works. Store this one somewhere safe.");
-                key_box(ui, ctx, &text, &folder, &mut error);
+                key_box(ui, &text, &folder, &mut error);
                 if primary(ui, true, "Done").clicked() {
                     self.page = done("Password changed", "The folder is still locked.", Some(folder));
                 } else {
@@ -543,7 +670,7 @@ impl App {
                 busy(ui, ctx, &job);
                 self.page = Page::Busy(job);
             }
-            page @ Page::Drive { .. } => {
+            page @ Page::Drive(_) => {
                 self.page = page;
                 self.drive(ui, ctx);
             }
@@ -677,7 +804,15 @@ impl App {
     }
 
     fn drive(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let Page::Drive { drive, folder, open_files, checked, confirm, error } = &mut self.page else { return };
+        let Page::Drive(OpenDrive { drive, folder, open_files, checked, confirm, error, notes, .. }) = &mut self.page
+        else {
+            return;
+        };
+        let slot = drive.lock();
+        let Some(drive) = slot.as_ref() else {
+            heading(ui, "Closing the drive"); // The result arrives in a moment.
+            return;
+        };
         if checked.elapsed() > Duration::from_secs(1) {
             *open_files = drive.open_files();
             *checked = Instant::now();
@@ -694,9 +829,9 @@ impl App {
             "Work with your files on this drive. Everything you save there is encrypted before it reaches the disk. \
              Closing this window locks the folder again.",
         );
-        if let Some(e) = error {
+        for n in error.iter().chain(notes.iter()) {
             ui.add_space(8.0);
-            ui.colored_label(bad(ui), e.as_str());
+            ui.colored_label(bad(ui), n.as_str());
         }
         ui.add_space(16.0);
         let root = drive.root();
@@ -721,6 +856,7 @@ impl App {
                 platform::shell_open(&root);
             }
         }
+        drop(slot);
         if let Some(force) = action {
             self.close_drive(ctx, force);
         }
@@ -802,13 +938,30 @@ impl App {
                 login_changed = true;
             }
         }
-        if (changed || login_changed) && let Err(e) = self.settings.save() {
-            form.note = Some(format!("The settings could not be saved: {e}"));
-        }
-
         ui.add_space(14.0);
         ui.label(RichText::new("Virtual drive").strong());
         winfsp_status(ui);
+        let mut safety = ui.checkbox(&mut self.settings.lock_with_screen, "Lock it when I lock the screen").changed();
+        ui.horizontal(|ui| {
+            let mut on = self.settings.idle_minutes > 0;
+            if ui.checkbox(&mut on, "Lock it when I am away for").changed() {
+                self.settings.idle_minutes = if on { 15 } else { 0 };
+                safety = true;
+            }
+            let minutes = egui::DragValue::new(&mut self.settings.idle_minutes).range(1..=600).suffix(" min");
+            safety |= on && ui.add(minutes).changed();
+        });
+        note(ui, "Waits while a program still has a file open, so that no work is lost.");
+
+        ui.add_space(14.0);
+        ui.label(RichText::new("Privacy").strong());
+        if ui.checkbox(&mut self.settings.hide_window, "Hide this window from screenshots and screen sharing").changed() {
+            platform::hide_from_capture(self.window, self.settings.hide_window);
+            safety = true;
+        }
+        if (changed || login_changed || safety) && let Err(e) = self.settings.save() {
+            form.note = Some(format!("The settings could not be saved: {e}"));
+        }
         if let Some(n) = &form.note {
             ui.add_space(8.0);
             ui.colored_label(bad(ui), n);
@@ -830,21 +983,51 @@ fn winfsp_status(ui: &mut Ui) {
     }
 }
 
-fn password_pair(ui: &mut Ui, password: &mut Secret, repeat: &mut Secret, show: &mut bool, hint: &mut String) -> (bool, bool) {
+fn password_pair(
+    ui: &mut Ui,
+    folder: &Path,
+    password: &mut Secret,
+    repeat: &mut Secret,
+    show: &mut bool,
+    hint: &mut String,
+    judged: &mut Judged,
+) -> (bool, bool) {
     password_field(ui, "Password", password, *show);
     let enter = password_field(ui, "Repeat the password", repeat, *show);
-    ui.checkbox(show, "Show the password");
+    ui.horizontal(|ui| {
+        ui.checkbox(show, "Show the password");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Suggest a strong one").clicked() {
+                *password = strength::suggest();
+                *repeat = password.clone();
+                *show = true;
+            }
+        });
+    });
     let matches = password == repeat;
+    let mut allowed = false;
+    if password.is_empty() {
+        note(ui, "The encryption is only as strong as the password.");
+    } else {
+        let s = judged.get(password, folder);
+        allowed = s.level > Level::TooWeak;
+        let (color, text) = match s.level {
+            Level::TooWeak => (bad(ui), "Too easy to guess. Make it longer, or use four random words."),
+            Level::Weak => (bad(ui), "Weak"),
+            Level::Good => (good(ui), "Good"),
+            Level::Strong => (good(ui), "Strong"),
+        };
+        ui.colored_label(color, text);
+        note(ui, &format!("Estimated time to guess it with 1,000 graphics cards: {}.", s.time));
+    }
     if !repeat.is_empty() && !matches {
         ui.colored_label(bad(ui), "The passwords are not the same.");
-    } else if password.chars().count() < 12 {
-        note(ui, "The encryption is only as strong as the password. Use at least 12 characters, or four random words.");
     }
     ui.add_space(10.0);
     text_field(ui, "Password hint (optional)", hint);
     note(ui, "Anyone who opens this folder can read the hint.");
     ui.add_space(6.0);
-    (matches && !password.is_empty(), enter)
+    (matches && allowed, enter)
 }
 
 fn protect(ui: &mut Ui, ctx: &egui::Context, mut form: ProtectForm, settings: &Settings) -> Page {
@@ -867,7 +1050,9 @@ fn protect(ui: &mut Ui, ctx: &egui::Context, mut form: ProtectForm, settings: &S
         }
     }
     ui.add_space(12.0);
-    let (ok, enter) = password_pair(ui, &mut form.password, &mut form.repeat, &mut form.show, &mut form.hint);
+    let (ok, enter) = password_pair(
+        ui, &form.folder, &mut form.password, &mut form.repeat, &mut form.show, &mut form.hint, &mut form.judged,
+    );
     ui.checkbox(&mut form.recovery, "Create a recovery key");
     note(
         ui,
@@ -893,7 +1078,7 @@ fn protect(ui: &mut Ui, ctx: &egui::Context, mut form: ProtectForm, settings: &S
 fn start_protect(ctx: &egui::Context, form: ProtectForm, key: Option<Arc<RecoveryKey>>, settings: &Settings) -> Page {
     let options = settings.options;
     run(ctx, "Locking", true, move |p| {
-        match Vault::create(&form.folder, &form.password, &form.hint, key.as_deref(), options, Kdf::DEFAULT) {
+        match Vault::create(&form.folder, &form.password, &form.hint, key.as_deref(), options, Kdf::for_this_computer()) {
             Ok(v) => lock_page(Box::new(v), true, p),
             Err(e) => failed("The folder was not locked", &e.to_string(), Some(form.folder)),
         }
@@ -916,7 +1101,7 @@ fn save_key(
         "If you forget the password, this key is the only way back to your files. \
          It is shown only now. Droplock does not keep it or send it anywhere.",
     );
-    key_box(ui, ctx, &text, &form.folder, &mut error);
+    key_box(ui, &text, &form.folder, &mut error);
     ui.checkbox(&mut saved, "I have stored the key somewhere safe");
     ui.add_space(12.0);
     if primary(ui, saved, "Lock now").clicked() {
@@ -925,15 +1110,15 @@ fn save_key(
     Page::SaveKey { form, key, text, saved, error }
 }
 
-fn key_box(ui: &mut Ui, ctx: &egui::Context, text: &Secret, folder: &Path, error: &mut Option<String>) {
+fn key_box(ui: &mut Ui, text: &Secret, folder: &Path, error: &mut Option<String>) {
     ui.add_space(12.0);
     egui::Frame::new().fill(ui.visuals().faint_bg_color).corner_radius(8).inner_margin(16.0).show(ui, |ui| {
         let (a, b) = text.split_at(20);
         ui.add(egui::Label::new(RichText::new(format!("{a}\n{b}")).strong().font(FontId::monospace(20.0))).selectable(true));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if ui.button("Copy").clicked() {
-                ctx.copy_text(text.to_string());
+            if ui.button("Copy").on_hover_text("Stays on the clipboard for 30 seconds").clicked() {
+                *error = platform::copy_secret(text).err().map(|e| format!("The key could not be copied: {e}"));
             }
             if ui.button("Save as a file…").clicked() {
                 *error = save_key_file(text, folder).err();
@@ -982,6 +1167,14 @@ fn unlock(ui: &mut Ui, ctx: &egui::Context, mut form: UnlockForm) -> Page {
         State::Locked => {}
         State::Open => drop(ui.label("Enter the password of this folder to lock it again.")),
         State::Busy => drop(ui.label("Nothing is lost. Enter the password to finish or undo.")),
+    }
+    if form.other_program {
+        ui.add_space(8.0);
+        ui.colored_label(
+            bad(ui),
+            "The Droplock.exe in this folder is not the same program as this one. It may be another version, \
+             or a fake that steals passwords. Unlock the folder from here, not with that file.",
+        );
     }
     ui.add_space(12.0);
     let label = if form.use_recovery { "Recovery key" } else { "Password" };
@@ -1061,13 +1254,23 @@ fn unlock(ui: &mut Ui, ctx: &egui::Context, mut form: UnlockForm) -> Page {
         form.error = Some("A recovery key has 32 letters and digits. Check for typing mistakes.".into());
         return Page::Unlock(form);
     }
+    let then = ctx.clone();
     run(ctx, "Opening", true, move |p| {
         let opened = match &parsed {
             Some(key) => Vault::open_with_recovery(&form.folder, key),
             None => Vault::open(&form.folder, &form.secret),
         };
         let vault = match opened {
-            Ok(v) => Box::new(v),
+            Ok(mut v) => {
+                if settings::is_older_than_seen(v.id(), v.generation()) {
+                    v.warnings.push(
+                        "This is an older copy of the locked folder than the one last used on this computer. \
+                         If you did not restore a backup, somebody else replaced it."
+                            .into(),
+                    );
+                }
+                Box::new(v)
+            }
             Err(e) => {
                 form.error = Some(e.to_string());
                 if matches!(e, Error::WrongPassword) {
@@ -1079,11 +1282,13 @@ fn unlock(ui: &mut Ui, ctx: &egui::Context, mut form: UnlockForm) -> Page {
         if change || form.use_recovery {
             return Page::NewPassword(NewPasswordForm {
                 hint: vault.header.hint.clone(),
+                // Whoever knew the old password may know the old key as well.
+                new_key: vault.header.has_recovery(),
                 vault,
                 password: Secret::default(),
                 repeat: Secret::default(),
                 show: false,
-                new_key: false,
+                judged: Judged::default(),
             });
         }
         match state {
@@ -1095,7 +1300,7 @@ fn unlock(ui: &mut Ui, ctx: &egui::Context, mut form: UnlockForm) -> Page {
                 Page::Partial { vault, message, problems: Vec::new() }
             }
             State::Locked => match form.mode {
-                Mode::Drive => mount_page(vault),
+                Mode::Drive => mount_page(vault, &then),
                 Mode::Temporary => unlock_page(vault, false, p),
                 Mode::Complete => unlock_page(vault, true, p),
                 Mode::AddNew => lock_page(vault, false, p),
@@ -1108,9 +1313,18 @@ fn new_password(ui: &mut Ui, ctx: &egui::Context, mut form: NewPasswordForm) -> 
     heading(ui, "Choose a new password");
     folder_label(ui, &form.vault.folder());
     ui.add_space(12.0);
-    let (ok, enter) = password_pair(ui, &mut form.password, &mut form.repeat, &mut form.show, &mut form.hint);
+    let folder = form.vault.folder();
+    let (ok, enter) = password_pair(
+        ui, &folder, &mut form.password, &mut form.repeat, &mut form.show, &mut form.hint, &mut form.judged,
+    );
     ui.checkbox(&mut form.new_key, "Create a new recovery key");
     note(ui, "The previous recovery key stops working. Do this if someone else may have seen it.");
+    ui.add_space(8.0);
+    note(
+        ui,
+        "Does someone know the old password? Then also unlock and lock the folder once afterwards. \
+         That encrypts everything again with a new key.",
+    );
     ui.add_space(12.0);
     if !(primary(ui, ok, "Change the password").clicked() || enter && ok) {
         return Page::NewPassword(form);
@@ -1118,7 +1332,7 @@ fn new_password(ui: &mut Ui, ctx: &egui::Context, mut form: NewPasswordForm) -> 
     run(ctx, "Changing the password", false, move |_| {
         let folder = form.vault.folder();
         let key = form.new_key.then(RecoveryKey::generate);
-        match form.vault.change_password(&form.password, &form.hint, key.as_ref()) {
+        match form.vault.change_password(&form.password, &form.hint, key.as_ref(), Kdf::for_this_computer()) {
             Err(e) => failed("The password was not changed", &e.to_string(), Some(folder)),
             Ok(()) => match key {
                 Some(k) => Page::ShowKey { folder, text: k.format(), error: None },

@@ -151,7 +151,7 @@ fn wrong_secrets_are_refused() {
     // The recovery key opens the folder and can set a new password.
     let new_key = RecoveryKey::generate();
     let mut v = Vault::open_with_recovery(root, &key).unwrap();
-    v.change_password("new password", "new hint", Some(&new_key)).unwrap();
+    v.change_password("new password", "new hint", Some(&new_key), FAST).unwrap();
     drop(v);
     assert!(matches!(Vault::open(root, PW), Err(Error::WrongPassword)));
     assert!(matches!(Vault::open_with_recovery(root, &key), Err(Error::WrongRecoveryKey)));
@@ -351,7 +351,7 @@ fn guard_sign_and_program() {
         assert!(fs::remove_file(root.join(VAULT_DIR).join("index")).is_err());
     }
     let mut v = Vault::open(root, PW).unwrap();
-    v.change_password("other", "", None).unwrap();
+    v.change_password("other", "", None, FAST).unwrap();
     drop(v);
     let mut v = Vault::open(root, "other").unwrap();
     let report = v.unlock(&Progress::default()).unwrap();

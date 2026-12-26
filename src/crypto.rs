@@ -44,16 +44,28 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
 }
 
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct Key([u8; 32]);
+/// Kept on the heap, so that moving a key does not leave copies on the stack.
+pub struct Key(Box<[u8; 32]>);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl Key {
     pub fn generate() -> Self {
-        Key(random())
+        Key(Box::new(random()))
     }
 
     pub fn from_slice(bytes: &[u8]) -> Option<Self> {
-        bytes.try_into().ok().map(Key)
+        bytes.try_into().ok().map(|b| Key(Box::new(b)))
+    }
+
+    /// Asks Windows never to write this key to the page file.
+    pub fn pinned(self) -> Self {
+        crate::platform::keep_in_memory(&*self.0);
+        self
     }
 
     pub(crate) fn bytes(&self) -> &[u8; 32] {
@@ -62,15 +74,15 @@ impl Key {
 
     /// Derives an independent sub-key for `purpose` and `context`.
     pub fn derive(&self, purpose: &str, context: &[u8]) -> Key {
-        let mut out = Key([0; 32]);
-        Hkdf::<Sha256>::new(None, &self.0)
-            .expand_multi_info(&[b"droplock/v1/", purpose.as_bytes(), b"/", context], &mut out.0)
+        let mut out = Key(Box::new([0; 32]));
+        Hkdf::<Sha256>::new(None, &*self.0)
+            .expand_multi_info(&[b"droplock/v1/", purpose.as_bytes(), b"/", context], &mut *out.0)
             .expect("32 bytes is a valid HKDF output length");
         out
     }
 
     fn cipher(&self) -> Aes256Gcm {
-        Aes256Gcm::new((&self.0).into())
+        Aes256Gcm::new((&*self.0).into())
     }
 
     /// One-shot authenticated encryption: `nonce || ciphertext || tag`.
@@ -157,7 +169,19 @@ pub struct Kdf {
 }
 
 impl Kdf {
-    pub const DEFAULT: Kdf = Kdf { memory_kib: 256 * 1024, passes: 3, lanes: 4 };
+    pub const DEFAULT: Kdf = Kdf { memory_kib: 512 * 1024, passes: 3, lanes: 4 };
+
+    /// At least the default, and more on fast computers, so that every guess
+    /// costs an attacker as much as one second of this computer's time.
+    pub fn for_this_computer() -> Kdf {
+        let start = std::time::Instant::now();
+        if Kdf::DEFAULT.derive("", &[0; 16]).is_err() {
+            return Kdf::DEFAULT;
+        }
+        let per_pass = start.elapsed().as_secs_f64() / f64::from(Kdf::DEFAULT.passes);
+        let passes = (1.0 / per_pass.max(0.001)) as u32;
+        Kdf { passes: passes.clamp(Kdf::DEFAULT.passes, 12), ..Kdf::DEFAULT }
+    }
 
     pub fn derive(&self, password: &str, salt: &[u8]) -> Result<Key> {
         // The settings come from a file anyone may have edited. Refuse values
@@ -170,9 +194,15 @@ impl Kdf {
         let password: Zeroizing<String> = Zeroizing::new(password.nfc().collect());
         let params = argon2::Params::new(self.memory_kib, self.passes, self.lanes, Some(32))
             .map_err(|_| Error::Damaged("the key settings are invalid".into()))?;
-        let mut key = Key([0; 32]);
+        // Reserved by hand, because a failed allocation would end the program.
+        let mut memory: Vec<argon2::Block> = Vec::new();
+        memory.try_reserve_exact(params.block_count()).map_err(|_| {
+            Error::Other(format!("This needs {} MB of free memory. Close some programs and try again.", self.memory_kib / 1024))
+        })?;
+        memory.resize(params.block_count(), argon2::Block::default());
+        let mut key = Key(Box::new([0; 32]));
         argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
-            .hash_password_into(password.as_bytes(), salt, &mut key.0)
+            .hash_password_into_with_memory(password.as_bytes(), salt, &mut *key.0, &mut memory)
             .map_err(|e| Error::Other(format!("could not derive the key: {e}")))?;
         Ok(key)
     }
@@ -193,7 +223,7 @@ impl RecoveryKey {
 
     pub fn wrapping_key(&self, vault_id: &[u8]) -> Key {
         // The code is already 160 random bits, so no slow KDF is needed.
-        let mut wide = Key([0; 32]);
+        let mut wide = Key(Box::new([0; 32]));
         wide.0[..20].copy_from_slice(&self.0);
         wide.derive("recovery", vault_id)
     }

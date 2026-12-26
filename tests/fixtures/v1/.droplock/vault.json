@@ -1,0 +1,23 @@
+{
+  "format": "droplock",
+  "version": 1,
+  "id": "358faa5c15e066ba15e275728c88dd00",
+  "state": "locked",
+  "hint": "old hint",
+  "kdf": {
+    "memory_kib": 64,
+    "passes": 1,
+    "lanes": 1
+  },
+  "salt": "6a3d74db4e734af81bf1b37b1bb6a622",
+  "password_slot": "7af0a7f901e7bab31386b49e4875e87509342c9cdf103efdcbbbed36f3d60dd2888635f8ef416d93ea79287f821e0816ec730f8e2dbc2546762c4254",
+  "recovery_slot": "e87b28b447e9409c1520cea7183e80c750907563bfb197d5e460a1de977e37d1676621db5f90b533008a97af1db5013dd1fddcc5c333ffe05215b289",
+  "options": {
+    "shred": false,
+    "place_program": false,
+    "sign": false,
+    "guard": false
+  },
+  "placed_program": false,
+  "folder_attrs": null
+}

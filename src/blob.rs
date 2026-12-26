@@ -19,6 +19,19 @@ pub fn sealed_len(len: u64) -> u64 {
     len + len.div_ceil(CHUNK as u64) * OVERHEAD as u64
 }
 
+/// The length that is stored for a file of `len` bytes. Rounding hides exact
+/// sizes, which could otherwise identify well-known files. This is the Padmé
+/// scheme: it adds at most 12 %, and far less for large files.
+pub fn padded(len: u64) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    let len = len.max(1024);
+    let exponent = u64::from(len.ilog2());
+    let kept = u64::from(exponent.ilog2()) + 1;
+    len.next_multiple_of(1 << (exponent - kept))
+}
+
 pub fn damaged() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "the encrypted data was altered or damaged")
 }
@@ -60,15 +73,26 @@ pub fn encrypt(
     let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
     let result = (|| {
         while n > 0 {
+            size += n as u64;
+            if n < CHUNK {
+                plain[n..].fill(0);
+                n = (padded(size) - index * CHUNK as u64).min(CHUNK as u64) as usize;
+            }
             cipher.seal(index, &plain[..n], &mut sealed);
             out.write_all(&sealed)?;
-            size += n as u64;
             index += 1;
-            tick(n as u64)?;
-            n = if n == CHUNK { read_full(src, &mut plain)? } else { 0 };
+            tick(size.min(index * CHUNK as u64) - (index - 1) * CHUNK as u64)?;
+            n = if size == index * CHUNK as u64 { read_full(src, &mut plain)? } else { 0 };
+        }
+        plain.fill(0);
+        while index * (CHUNK as u64) < padded(size) {
+            let n = (padded(size) - index * CHUNK as u64).min(CHUNK as u64) as usize;
+            cipher.seal(index, &plain[..n], &mut sealed);
+            out.write_all(&sealed)?;
+            index += 1;
         }
         out.sync_all()?;
-        verify(&cipher, &out, size)?;
+        verify(&cipher, &out, padded(size))?;
         Ok(size)
     })();
     if result.is_err() {
@@ -134,6 +158,8 @@ pub struct OpenBlob {
     chunk: Zeroizing<Vec<u8>>,
     dirty: bool,
     unsynced: bool,
+    /// Written to since the stored length was last rounded.
+    unpadded: bool,
 }
 
 impl OpenBlob {
@@ -149,6 +175,7 @@ impl OpenBlob {
             chunk: Zeroizing::new(Vec::with_capacity(SEALED_CHUNK)),
             dirty: false,
             unsynced: false,
+            unpadded: false,
         }
     }
 
@@ -158,6 +185,25 @@ impl OpenBlob {
         self.write_back()?;
         *self = OpenBlob::new(&self.data_dir, master, id);
         Ok(())
+    }
+
+    /// Rounds the stored length up, see [`padded`]. Returns whether it wrote.
+    pub fn pad(&mut self, valid: u64) -> io::Result<bool> {
+        if !self.unpadded || valid == 0 {
+            return Ok(false);
+        }
+        let target = padded(valid);
+        for index in (valid - 1) / CHUNK as u64..target.div_ceil(CHUNK as u64) {
+            self.load(index, valid)?;
+            let len = (target - index * CHUNK as u64).min(CHUNK as u64) as usize;
+            if self.chunk.len() < len {
+                self.chunk.resize(len, 0);
+            }
+            self.dirty = true;
+        }
+        self.write_back()?;
+        self.unpadded = false;
+        Ok(true)
     }
 
     /// Hands cached data to Windows and frees the buffer. The data still needs
@@ -286,6 +332,7 @@ impl OpenBlob {
             None => self.chunk[at..at + n].fill(0),
         }
         self.dirty = true;
+        self.unpadded = true;
         Ok(())
     }
 
@@ -333,9 +380,10 @@ impl OpenBlob {
 
     /// Gives back disk space that is no longer needed for `valid` bytes.
     pub fn trim(&mut self, valid: u64) -> io::Result<()> {
-        let max = valid.div_ceil(CHUNK as u64) * SEALED_CHUNK as u64;
+        let chunks = padded(valid).div_ceil(CHUNK as u64);
+        let max = chunks * SEALED_CHUNK as u64;
         if let Some(i) = self.index
-            && i >= valid.div_ceil(CHUNK as u64)
+            && i >= chunks
         {
             self.index = None;
             self.dirty = false;
@@ -401,7 +449,10 @@ mod tests {
                     blob.shrink(valid);
                 }
                 6 => model.resize(model.len() + rng(100_000) as usize, 0),
-                7 => blob.flush().unwrap(),
+                7 => {
+                    blob.pad(valid).unwrap();
+                    blob.flush().unwrap();
+                }
                 8 => blob.trim(valid).unwrap(),
                 9 => {
                     blob.flush().unwrap();
@@ -417,6 +468,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stored_lengths_reveal_only_a_size_class() {
+        for len in [1, 1023, 1024, 1025, 65_535, 65_536, 65_537, 3_000_000, u64::from(u32::MAX), 1 << 40] {
+            let p = padded(len);
+            assert!(p >= len && (p - len) as f64 <= (len.max(1024) as f64 * 0.12).max(1024.0), "{len} -> {p}");
+            assert_eq!(padded(p), p);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let master = Key::generate();
+        let stored = |id: u8, len: usize| {
+            let src = dir.path().join("src");
+            fs::write(&src, vec![id; len]).unwrap();
+            let mut ticks = 0;
+            let size = encrypt(dir.path(), &master, [id; 16], &mut File::open(&src).unwrap(), |n| {
+                ticks += n;
+                Ok(())
+            });
+            assert_eq!((size.unwrap(), ticks), (len as u64, len as u64));
+            // The same file written through the virtual drive looks the same.
+            let mut blob = OpenBlob::new(dir.path(), &master, [id + 100; 16]);
+            let valid = blob.write(&vec![id; len], 0, 0).unwrap();
+            blob.pad(valid).unwrap();
+            blob.flush().unwrap();
+            let size = |id| fs::metadata(path(dir.path(), &[id; 16])).unwrap().len();
+            assert_eq!(size(id), size(id + 100), "length {len}");
+            size(id)
+        };
+        assert_eq!(stored(1, 5), stored(2, 1000));
+        assert_eq!(stored(3, 1_000_000), stored(4, 1_000_500));
+        assert_eq!(stored(5, 65_536), sealed_len(65_536));
+        assert_ne!(stored(6, 65_537), sealed_len(65_537));
     }
 
     #[test]

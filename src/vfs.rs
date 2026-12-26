@@ -275,11 +275,20 @@ impl FileSystemContext for Drive {
     }
 
     fn close(&self, handle: Handle) {
-        if let Some(file) = &handle.file
-            && file.handles.fetch_sub(1, SeqCst) == 1
-            && file.blob.lock().park().is_err()
-        {
-            self.0.changed(); // The next flush retries and reports the error.
+        let Some(file) = &handle.file else { return };
+        if file.handles.fetch_sub(1, SeqCst) != 1 {
+            return;
+        }
+        let mut blob = file.blob.lock();
+        let now = self.0.tree.read().get(handle.id).and_then(Node::file).map(|f| (f.blob, f.valid));
+        let padded = match now {
+            Some((id, valid)) if id == blob.id() => blob.pad(valid),
+            _ => Ok(false),
+        };
+        // The next flush retries after an error, and reports it.
+        if !matches!(padded, Ok(false)) || blob.park().is_err() {
+            let _ = blob.park();
+            self.0.changed();
         }
     }
 

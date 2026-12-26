@@ -10,22 +10,36 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-use windows::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, HANDLE, HWND};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    SE_KERNEL_OBJECT, SetSecurityInfo,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock, VirtualLock};
+use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::SystemInformation::GetTickCount;
+use windows::Win32::System::SystemServices::PROCESS_MITIGATION_IMAGE_LOAD_POLICY;
 use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcessToken, ProcessImageLoadPolicy, SetProcessMitigationPolicy,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{
     SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW, SHChangeNotify, ShellExecuteW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SW_SHOWNORMAL, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+};
 use windows::core::{PCWSTR, PWSTR};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -444,6 +458,136 @@ pub fn read_registry(root: HKEY, key: &str, name: &str) -> Option<String> {
     r.is_ok().then(|| OsString::from_wide(&buf[..len]).to_string_lossy().into_owned())
 }
 
+// --- Protecting Droplock itself --------------------------------------------
+
+/// Makes life harder for other programs of the same user. Called first.
+pub fn harden_process() {
+    // SAFETY: plain calls with valid constants and correctly sized structures.
+    unsafe {
+        // Load libraries only from System32, never from next to the program.
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        // No libraries from the network or written by sandboxed programs.
+        let mut policy = PROCESS_MITIGATION_IMAGE_LOAD_POLICY::default();
+        policy.Anonymous.Flags = 0b111;
+        let _ = SetProcessMitigationPolicy(ProcessImageLoadPolicy, (&raw const policy).cast(), size_of_val(&policy));
+        // A crash must not write a memory dump, which would contain keys.
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    }
+    let _ = restrict_process();
+}
+
+/// Denies other programs of this user the right to read this program's memory.
+/// Administrators can still do it.
+fn restrict_process() -> io::Result<()> {
+    let sid = current_user_sid()?;
+    // Synchronize, query limited information, terminate. The owner's implicit
+    // right to change these rules is taken away with OWNER RIGHTS (OW).
+    let sd = descriptor(&format!("D:P(A;;0x101001;;;{sid})(A;;0x101001;;;SY)(A;;RC;;;OW)"))?;
+    let mut acl = std::ptr::null_mut();
+    let (mut present, mut defaulted) = (windows::core::BOOL(0), windows::core::BOOL(0));
+    // SAFETY: `sd` is a valid self-relative descriptor that outlives `acl`.
+    unsafe {
+        let sd = PSECURITY_DESCRIPTOR(sd.as_ptr().cast_mut().cast());
+        GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut defaulted).map_err(win)?;
+        let info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        let r = SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, info, None, None, Some(acl), None);
+        if r.is_ok() { Ok(()) } else { Err(io::Error::from_raw_os_error(r.0 as i32)) }
+    }
+}
+
+/// Keeps memory out of the page file. Windows allows this for small amounts.
+pub fn keep_in_memory<T>(value: &T) {
+    // SAFETY: the range is one live object.
+    let _ = unsafe { VirtualLock(std::ptr::from_ref(value).cast(), size_of::<T>()) };
+}
+
+/// Hides a window from screenshots, screen sharing and Windows Recall.
+pub fn hide_from_capture(window: isize, hide: bool) {
+    let mode = if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    // SAFETY: an invalid handle only makes the call fail.
+    let _ = unsafe { SetWindowDisplayAffinity(HWND(window as *mut _), mode) };
+}
+
+static COPIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Copies a secret, keeps it out of the clipboard history and the cloud
+/// clipboard, and removes it after half a minute.
+pub fn copy_secret(text: &str) -> io::Result<()> {
+    let put = |format: u32, bytes: &[u8]| -> io::Result<()> {
+        // SAFETY: the block is as large as `bytes`; the clipboard owns it after
+        // success.
+        unsafe {
+            let block = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(win)?;
+            let at = GlobalLock(block);
+            if at.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.cast(), bytes.len());
+            let _ = GlobalUnlock(block);
+            SetClipboardData(format, Some(HANDLE(block.0))).map_err(win).map(drop)
+        }
+    };
+    let text: zeroize::Zeroizing<Vec<u8>> =
+        zeroize::Zeroizing::new(wide(text).iter().flat_map(|c| c.to_le_bytes()).collect());
+    // SAFETY: opened and closed in pairs; the names are null-terminated.
+    unsafe {
+        OpenClipboard(None).map_err(win)?;
+        let result = EmptyClipboard().map_err(win).and_then(|()| {
+            for name in ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+                put(RegisterClipboardFormatW(PCWSTR(wide(name).as_ptr())), &0u32.to_le_bytes())?;
+            }
+            put(13, &text) // CF_UNICODETEXT
+        });
+        let _ = CloseClipboard();
+        COPIED.store(GetClipboardSequenceNumber(), std::sync::atomic::Ordering::SeqCst);
+        result?;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(30));
+        clear_copied_secret();
+    });
+    Ok(())
+}
+
+/// Empties the clipboard if it still holds the last secret.
+pub fn clear_copied_secret() {
+    let copied = COPIED.swap(0, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: opened and closed in pairs.
+    unsafe {
+        if copied != 0 && copied == GetClipboardSequenceNumber() && OpenClipboard(None).is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+/// Whether the user has locked the screen or switched to another account.
+pub fn screen_locked() -> bool {
+    let mut data = PWSTR::null();
+    let mut len = 0;
+    // SAFETY: on success `data` points to a WTSINFOEXW that we free.
+    unsafe {
+        if WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut data, &mut len).is_err() {
+            return false;
+        }
+        let info = data.0.cast::<WTSINFOEXW>().read_unaligned();
+        WTSFreeMemory(data.0.cast());
+        info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags == 0 // WTS_SESSIONSTATE_LOCK
+    }
+}
+
+/// Time since the last key press or mouse movement.
+pub fn idle_time() -> Duration {
+    let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: the size field is set as required.
+    unsafe {
+        if !GetLastInputInfo(&mut info).as_bool() {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(u64::from(GetTickCount().wrapping_sub(info.dwTime)))
+    }
+}
+
 // --- Security --------------------------------------------------------------
 
 /// A security descriptor that gives access to the current user (and Windows
@@ -451,7 +595,11 @@ pub fn read_registry(root: HKEY, key: &str, name: &str) -> Option<String> {
 /// computer cannot read it while it is open.
 pub fn private_descriptor() -> io::Result<Vec<u8>> {
     let sid = current_user_sid()?;
-    let sddl = wide(format!("O:{sid}G:{sid}D:P(A;;FA;;;SY)(A;;FA;;;{sid})"));
+    descriptor(&format!("O:{sid}G:{sid}D:P(A;;FA;;;SY)(A;;FA;;;{sid})"))
+}
+
+fn descriptor(sddl: &str) -> io::Result<Vec<u8>> {
+    let sddl = wide(sddl);
     let mut sd = PSECURITY_DESCRIPTOR::default();
     let mut len = 0u32;
     // SAFETY: on success `sd` points to `len` bytes that we copy, then free.

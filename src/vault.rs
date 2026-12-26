@@ -6,6 +6,7 @@
 //!   vault.bak       copy of vault.json
 //!   index           encrypted directory tree
 //!   index.bak       copy of index
+//!   index.next      only while the master key is being changed
 //!   data/ab/ab12…   encrypted file contents
 //!   trash/, tmp/    only used while working
 //! ```
@@ -34,7 +35,9 @@ pub const VAULT_DIR: &str = ".droplock";
 pub const PROGRAM: &str = "Droplock.exe";
 const SIGN_FILE: &str = "desktop.ini";
 const SIGN_MARK: &str = "[Droplock]";
-const INDEX_MAGIC: &[u8] = b"DLIX\x01";
+/// Version 1 had no generation number and no padding.
+const INDEX_V1: &[u8] = b"DLIX\x01";
+const INDEX_V2: &[u8] = b"DLIX\x02";
 const FOLDER_ICON: &[u8] = include_bytes!("../assets/folder.ico");
 /// Space kept free so that the index can always be written.
 const MARGIN: u64 = 32 * 1024 * 1024;
@@ -62,6 +65,13 @@ pub struct Header {
     salt: String,
     password_slot: String,
     recovery_slot: Option<String>,
+    /// The recovery key's wrapping key, readable only with the password. Lets
+    /// each lock use a new master key without asking for the recovery key.
+    #[serde(default)]
+    recovery_escrow: Option<String>,
+    /// Proves that nobody edited this file.
+    #[serde(default)]
+    mac: Option<String>,
     pub options: Options,
     /// Whether we created these, and so may remove them again.
     placed_program: bool,
@@ -103,13 +113,25 @@ impl Header {
         let h = read("vault.json")
             .or_else(|| read("vault.bak"))
             .ok_or_else(|| Error::Damaged("vault.json is missing or unreadable".into()))?;
-        if h.version != 1 {
+        if h.version > 2 {
             return Err(Error::Other("This folder was protected by a newer version of Droplock.".into()));
         }
         Ok(h)
     }
 
-    fn save(&self, dir: &Path) -> Result<()> {
+    /// Everything the MAC covers.
+    fn mac_input(&self) -> Vec<u8> {
+        serde_json::to_vec(&Header { mac: None, ..self.clone() }).expect("the header always serializes")
+    }
+
+    fn is_authentic(&self, master: &Key) -> bool {
+        let mac = self.mac.as_deref().and_then(unhex);
+        mac.is_some_and(|mac| master.derive("header", &[]).open(&self.mac_input(), &mac).is_some())
+    }
+
+    fn save(&mut self, dir: &Path, master: &Key) -> Result<()> {
+        self.version = 2;
+        self.mac = Some(hex(&master.derive("header", &[]).seal(&self.mac_input(), b"")));
         let bytes = serde_json::to_vec_pretty(self).expect("the header always serializes");
         for name in ["vault.json", "vault.bak"] {
             write_atomic(&dir.join(name), &bytes).context(|| format!("write {name}"))?;
@@ -117,32 +139,80 @@ impl Header {
         Ok(())
     }
 
-    fn wrap_password(&mut self, password: &str, master: &Key) -> Result<()> {
-        self.salt = hex(&random::<16>());
-        let kek = self.kdf.derive(password, &unhex(&self.salt).expect("just encoded"))?;
-        self.password_slot = hex(&master_seal(&kek, &self.slot_aad("password"), master));
-        Ok(())
+    fn recovery_aad(&self) -> Vec<u8> {
+        format!("droplock/v1/recovery/{}", self.id).into_bytes()
     }
 
-    fn wrap_recovery(&mut self, key: Option<&RecoveryKey>, master: &Key) {
-        self.recovery_slot = key.map(|k| {
-            let kek = k.wrapping_key(self.id.as_bytes());
-            hex(&master_seal(&kek, format!("droplock/v1/recovery/{}", self.id).as_bytes(), master))
-        });
+    /// Derives a wrapping key from a new password, with a new salt.
+    fn new_password(&mut self, password: &str) -> Result<Key> {
+        self.salt = hex(&random::<16>());
+        Ok(self.kdf.derive(password, &unhex(&self.salt).expect("just encoded"))?.pinned())
+    }
+
+    /// Wraps the master key for the password and, if given, the recovery key.
+    fn wrap(&mut self, master: &Key, kek: &Key, recovery: Option<&Key>) {
+        self.password_slot = hex(&kek.seal(&self.slot_aad("password"), master.bytes()));
+        self.recovery_slot = recovery.map(|r| hex(&r.seal(&self.recovery_aad(), master.bytes())));
+        self.recovery_escrow = recovery.map(|r| hex(&kek.seal(&self.slot_aad("escrow"), r.bytes())));
     }
 }
 
-fn master_seal(kek: &Key, aad: &[u8], master: &Key) -> Vec<u8> {
-    kek.seal(aad, master.bytes())
+/// The keys that open a vault.
+struct Keys {
+    master: Key,
+    /// Known when it was opened with the password.
+    password: Option<Key>,
+    /// Known when opened with the recovery key, or through the escrow.
+    recovery: Option<Key>,
+}
+
+/// Makes sure the vault's own directories are real ones. In a folder that
+/// somebody else prepared they could be links to the user's documents, and
+/// cleaning up would then delete those.
+fn check_layout(dir: &Path) -> Result<()> {
+    let bad = || Err(Error::Damaged("its data folder contains links to other places, which Droplock never makes".into()));
+    let read = |e: io::Error| Error::Io { what: "read the protected data folder".into(), source: e };
+    if !fs::symlink_metadata(dir).map_err(read)?.is_dir() {
+        return bad();
+    }
+    let mut stack = vec![dir.to_owned()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).map_err(read)? {
+            let e = e.map_err(read)?;
+            let kind = e.file_type().map_err(read)?;
+            if kind.is_symlink() {
+                return bad();
+            }
+            if kind.is_dir() {
+                stack.push(e.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The names Droplock gives to data files: 32 hexadecimal digits.
+fn is_blob_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.len() == 32 && unhex(n).is_some())
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("new");
-    let mut f = File::create(&tmp)?;
+    let mut f = create_fresh(&tmp)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     drop(f);
     platform::move_replace(&tmp, path)
+}
+
+/// Creates a file that did not exist, so that nothing is written through a
+/// link that somebody left under this name.
+fn create_fresh(path: &Path) -> io::Result<File> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    File::options().write(true).create_new(true).open(path)
 }
 
 /// What can be learned about a folder without its password.
@@ -163,6 +233,7 @@ impl Header {
 pub fn forget_password(folder: &Path) -> Result<()> {
     let root = canonical(folder)?;
     let dir = root.join(VAULT_DIR);
+    check_layout(&dir)?;
     let lock = take_lock(&dir)?;
     let shards = || fs::read_dir(dir.join("data")).into_iter().flatten().flatten();
     let has_data = shards().any(|s| fs::read_dir(s.path()).map_or(true, |mut d| d.next().is_some()));
@@ -341,6 +412,11 @@ pub struct Vault {
     pub(crate) dir: PathBuf,
     pub header: Header,
     pub(crate) master: Key,
+    password_key: Option<Key>,
+    recovery_key: Option<Key>,
+    generation: AtomicU64,
+    /// Things the user should know about the state of this vault.
+    pub warnings: Vec<String>,
     pub(crate) tree: Tree,
     /// The main index was unreadable and its backup is in use.
     pub from_backup: bool,
@@ -391,10 +467,10 @@ impl Vault {
         if root.components().any(|c| c.as_os_str().eq_ignore_ascii_case(VAULT_DIR)) {
             return Err(Error::Other("This folder holds the encrypted data of a protected folder.".into()));
         }
-        let master = Key::generate();
+        let master = Key::generate().pinned();
         let mut header = Header {
             format: "droplock".into(),
-            version: 1,
+            version: 2,
             id: hex(&random::<16>()),
             state: State::Busy,
             hint: hint.trim().to_owned(),
@@ -402,30 +478,37 @@ impl Vault {
             salt: String::new(),
             password_slot: String::new(),
             recovery_slot: None,
+            recovery_escrow: None,
+            mac: None,
             options,
             placed_program: false,
             folder_attrs: None,
         };
-        header.wrap_password(password, &master)?;
-        header.wrap_recovery(recovery, &master);
+        let kek = header.new_password(password)?;
+        let recovery = recovery.map(|r| r.wrapping_key(header.id.as_bytes()).pinned());
+        header.wrap(&master, &kek, recovery.as_ref());
 
         let dir = root.join(VAULT_DIR);
         fs::create_dir(&dir).context(|| "create the protected data folder".into())?;
         let build = || -> Result<Vault> {
             let lock = take_lock(&dir)?;
             platform::set_attrs(&dir, 0x2 | 0x4).context(|| "hide the protected data folder".into())?;
-            let vault = Vault {
+            let mut vault = Vault {
                 root: root.clone(),
                 dir: dir.clone(),
                 header,
                 master,
+                password_key: Some(kek),
+                recovery_key: recovery,
+                generation: AtomicU64::new(0),
+                warnings: Vec::new(),
                 tree: Tree::default(),
                 from_backup: false,
                 guarded: false,
                 _lock: lock,
             };
             vault.save_index(&vault.tree)?;
-            vault.header.save(&vault.dir)?;
+            vault.save_header()?;
             Ok(vault)
         };
         build().inspect_err(|_| {
@@ -437,44 +520,111 @@ impl Vault {
     pub fn open(folder: &Path, password: &str) -> Result<Vault> {
         Self::open_with(folder, |h| {
             let salt = unhex(&h.salt).ok_or_else(|| Error::Damaged("the salt is unreadable".into()))?;
-            let kek = h.kdf.derive(password, &salt)?;
-            unwrap(&kek, &h.slot_aad("password"), &h.password_slot).ok_or(Error::WrongPassword)
+            let mut kek = h.kdf.derive(password, &salt)?.pinned();
+            let master = unwrap(&kek, &h.slot_aad("password"), &h.password_slot).ok_or(Error::WrongPassword)?;
+            let escrow = h.recovery_escrow.as_ref();
+            let recovery = escrow.and_then(|slot| unwrap(&kek, &h.slot_aad("escrow"), slot));
+            if h.version == 1 {
+                // Made by an older Droplock: move to the stronger password
+                // function. It takes effect the next time the header is saved.
+                h.kdf = Kdf::DEFAULT;
+                kek = h.new_password(password)?;
+                h.password_slot = hex(&kek.seal(&h.slot_aad("password"), master.bytes()));
+            }
+            Ok(Keys { master, password: Some(kek), recovery })
         })
     }
 
     pub fn open_with_recovery(folder: &Path, key: &RecoveryKey) -> Result<Vault> {
         Self::open_with(folder, |h| {
             let slot = h.recovery_slot.as_ref().ok_or(Error::WrongRecoveryKey)?;
-            let kek = key.wrapping_key(h.id.as_bytes());
-            unwrap(&kek, format!("droplock/v1/recovery/{}", h.id).as_bytes(), slot)
-                .ok_or(Error::WrongRecoveryKey)
+            let kek = key.wrapping_key(h.id.as_bytes()).pinned();
+            let master = unwrap(&kek, &h.recovery_aad(), slot).ok_or(Error::WrongRecoveryKey)?;
+            Ok(Keys { master, password: None, recovery: Some(kek) })
         })
     }
 
-    fn open_with(folder: &Path, unlock: impl FnOnce(&Header) -> Result<Key>) -> Result<Vault> {
+    fn open_with(folder: &Path, unlock: impl FnOnce(&mut Header) -> Result<Keys>) -> Result<Vault> {
         let root = canonical(folder)?;
         let dir = root.join(VAULT_DIR);
-        let master = unlock(&Header::load(&dir)?)?;
+        check_layout(&dir)?;
         let lock = take_lock(&dir)?;
-        // Read again now that nobody else can change it.
-        let header = Header::load(&dir)?;
-        let load = |name: &str| -> Result<Tree> {
+        let loaded = Header::load(&dir)?;
+        let mut header = loaded.clone();
+        let keys = unlock(&mut header)?;
+        let master = keys.master.pinned();
+
+        let mut newest_format = false;
+        let mut load = |name: &str| -> Result<(u64, Tree)> {
             let bytes = fs::read(dir.join(name)).context(|| format!("read the {name} file"))?;
+            let v2 = bytes.starts_with(INDEX_V2);
             let sealed = bytes
-                .strip_prefix(INDEX_MAGIC)
+                .strip_prefix(if v2 { INDEX_V2 } else { INDEX_V1 })
                 .ok_or_else(|| Error::Damaged(format!("the {name} file is not recognised")))?;
             let plain = master
-                .derive("index", &[])
+                .derive(if v2 { "index2" } else { "index" }, &[])
                 .open(header.id.as_bytes(), sealed)
                 .ok_or_else(|| Error::Damaged(format!("the {name} file was altered")))?;
-            Tree::from_bytes(&plain)
+            if !v2 {
+                return Ok((0, Tree::from_bytes(&plain)?));
+            }
+            newest_format = true;
+            let number = |at: usize| Some(u64::from_le_bytes(plain.get(at..at + 8)?.try_into().ok()?));
+            let body = |len: u64| plain.get(16..16usize.checked_add(usize::try_from(len).ok()?)?);
+            let parsed = number(0).zip(number(8).and_then(body));
+            let (generation, body) = parsed.ok_or_else(|| Error::Damaged("the index is unreadable".into()))?;
+            Ok((generation, Tree::from_bytes(body)?))
         };
-        let (tree, from_backup) = match load("index") {
-            Ok(t) => (t, false),
-            Err(e) => (load("index.bak").map_err(|_| e)?, true),
-        };
+        // "index.next" exists only if a key change was interrupted.
+        let mut from_backup = false;
+        let mut damaged = false;
+        let (generation, tree) = load("index").or_else(|e| {
+            from_backup = true;
+            load("index.bak").inspect(|_| damaged = true).or_else(|_| load("index.next")).map_err(|_| e)
+        })?;
+
+        let mut warnings = Vec::new();
+        // The state only says what was going on and may be wrong. An old
+        // header next to a new index means that the MAC was stripped.
+        let authentic = if loaded.version >= 2 { loaded.is_authentic(&master) } else { !newest_format };
+        if !authentic {
+            header.options = Options::default();
+            header.placed_program = false;
+            header.folder_attrs = None;
+            header.hint.clear();
+            warnings.push(
+                "Someone changed the settings stored with this folder. They were reset. Your files are not affected.".into(),
+            );
+        }
+        if damaged {
+            warnings.push("The list of files was damaged and a backup copy was used. Check that nothing is missing.".into());
+        }
         let guarded = header.options.guard && platform::can_guard(&root);
-        Ok(Vault { root, dir, header, master, tree, from_backup, guarded, _lock: lock })
+        Ok(Vault {
+            root,
+            dir,
+            header,
+            master,
+            password_key: keys.password,
+            recovery_key: keys.recovery,
+            generation: AtomicU64::new(generation),
+            warnings,
+            tree,
+            from_backup,
+            guarded,
+            _lock: lock,
+        })
+    }
+
+    /// Identifies this vault across sessions, together with [`Self::generation`].
+    pub fn id(&self) -> &str {
+        &self.header.id
+    }
+
+    /// Grows with every change. A smaller number than seen before means that
+    /// the vault was replaced by an older copy of itself.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Relaxed)
     }
 
     pub fn folder(&self) -> PathBuf {
@@ -492,19 +642,53 @@ impl Vault {
 
     /// Saves the index twice. Returns only when both copies are on disk.
     pub(crate) fn save_index(&self, tree: &Tree) -> Result<()> {
-        let plain = zeroize::Zeroizing::new(tree.to_bytes());
-        let mut bytes = INDEX_MAGIC.to_vec();
-        bytes.extend(self.master.derive("index", &[]).seal(self.header.id.as_bytes(), &plain));
-        for name in ["index", "index.bak"] {
+        self.write_index(tree, &self.master, &["index", "index.bak"])
+    }
+
+    fn write_index(&self, tree: &Tree, master: &Key, names: &[&str]) -> Result<()> {
+        let generation = self.generation.fetch_add(1, Relaxed) + 1;
+        let body = zeroize::Zeroizing::new(tree.to_bytes());
+        let len = 16 + body.len();
+        // Padded, so that its size does not tell how many files there are.
+        let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(blob::padded(len as u64) as usize));
+        plain.extend(generation.to_le_bytes());
+        plain.extend((body.len() as u64).to_le_bytes());
+        plain.extend_from_slice(&body);
+        plain.resize(blob::padded(len as u64) as usize, 0);
+        let mut bytes = INDEX_V2.to_vec();
+        bytes.extend(master.derive("index2", &[]).seal(self.header.id.as_bytes(), &plain));
+        for name in names {
             write_atomic(&self.dir.join(name), &bytes).context(|| "save the encrypted index".into())?;
         }
         Ok(())
     }
 
+    fn save_header(&mut self) -> Result<()> {
+        self.header.save(&self.dir, &self.master)
+    }
+
+    /// Switches an empty vault to a new master key. Someone who once learned
+    /// an old password and kept a copy of the old header can then no longer
+    /// read what is locked from now on.
+    fn renew_master(&mut self) -> Result<()> {
+        let Some(kek) = &self.password_key else { return Ok(()) };
+        if !self.tree.is_empty() || (self.header.recovery_slot.is_some() && self.recovery_key.is_none()) {
+            return Ok(());
+        }
+        let master = Key::generate().pinned();
+        // If this is interrupted, one of the two indexes fits the header.
+        self.write_index(&self.tree, &master, &["index.next"])?;
+        self.header.wrap(&master, kek, self.recovery_key.as_ref());
+        self.master = master;
+        self.save_header()?;
+        self.save_index(&self.tree)?;
+        fs::remove_file(self.dir.join("index.next")).context(|| "finish changing the key".into())
+    }
+
     fn set_state(&mut self, state: State) -> Result<()> {
         if self.header.state != state {
             self.header.state = state;
-            self.header.save(&self.dir)?;
+            self.save_header()?;
         }
         Ok(())
     }
@@ -515,10 +699,11 @@ impl Vault {
             platform::set_guard(&self.dir, false).context(|| "unlock the protected data folder".into())?;
             self.guarded = false;
         }
+        check_layout(&self.dir)?;
         for name in ["trash", "tmp"] {
             let dir = self.dir.join(name);
             if let Ok(entries) = fs::read_dir(&dir) {
-                for e in entries.flatten() {
+                for e in entries.flatten().filter(|e| is_blob_name(&e.file_name())) {
                     destroy(&e.path(), self.header.options.shred);
                 }
                 let _ = fs::remove_dir(&dir);
@@ -530,7 +715,8 @@ impl Vault {
             let known: HashSet<String> = self.tree.files().map(|(_, _, f)| hex(&f.blob)).collect();
             for shard in fs::read_dir(self.data_dir()).into_iter().flatten().flatten() {
                 for e in fs::read_dir(shard.path()).into_iter().flatten().flatten() {
-                    if !e.file_name().to_str().is_some_and(|n| known.contains(n)) {
+                    let name = e.file_name();
+                    if is_blob_name(&name) && !name.to_str().is_some_and(|n| known.contains(n)) {
                         let _ = fs::remove_file(e.path());
                     }
                 }
@@ -554,24 +740,38 @@ impl Vault {
 
     /// Changes the password, and the recovery key if a new one is given.
     /// The data itself does not need to be encrypted again.
-    pub fn change_password(&mut self, password: &str, hint: &str, recovery: Option<&RecoveryKey>) -> Result<()> {
+    pub fn change_password(
+        &mut self,
+        password: &str,
+        hint: &str,
+        recovery: Option<&RecoveryKey>,
+        kdf: Kdf,
+    ) -> Result<()> {
         if password.is_empty() {
             return Err(Error::Other("Enter a password.".into()));
         }
         let mut header = self.header.clone();
-        header.wrap_password(password, &self.master)?;
+        header.kdf = kdf;
+        let kek = header.new_password(password)?;
         header.hint = hint.trim().to_owned();
-        if recovery.is_some() {
-            header.wrap_recovery(recovery, &self.master);
+        let new_recovery = recovery.map(|r| r.wrapping_key(header.id.as_bytes()).pinned());
+        let recovery = new_recovery.as_ref().or(self.recovery_key.as_ref());
+        let old_slot = header.recovery_slot.clone();
+        header.wrap(&self.master, &kek, recovery);
+        if recovery.is_none() {
+            // An older vault: its recovery key still works, but is not known here.
+            header.recovery_slot = old_slot;
         }
         let guarded = self.guarded;
         if guarded {
             platform::set_guard(&self.dir, false).context(|| "unlock the protected data folder".into())?;
             self.guarded = false;
         }
-        let saved = header.save(&self.dir);
+        let saved = header.save(&self.dir, &self.master);
         if saved.is_ok() {
             self.header = header;
+            self.password_key = Some(kek);
+            self.recovery_key = new_recovery.or(self.recovery_key.take());
         }
         if guarded {
             self.end_work();
@@ -589,6 +789,7 @@ impl Vault {
 
         self.begin_work()?;
         self.set_state(State::Busy)?;
+        self.renew_master()?;
         let result = self.lock_files(scan, progress).and_then(|report| {
             if report.problems.is_empty() {
                 self.finish_locked()?;
@@ -614,14 +815,14 @@ impl Vault {
             return Err(Error::InUse(in_use));
         }
         let largest = scan.files.iter().map(|f| f.size).max().unwrap_or(0);
-        if blob::sealed_len(largest) > u64::from(u32::MAX) && self.is_fat() {
+        if blob::sealed_len(blob::padded(largest)) > u64::from(u32::MAX) && self.is_fat() {
             return Err(Error::Other(
                 "This drive is formatted as FAT32, which cannot store the encrypted form of a file this close to 4 GB. \
                  Nothing was changed."
                     .into(),
             ));
         }
-        self.need_space(blob::sealed_len(largest))
+        self.need_space(blob::sealed_len(blob::padded(largest)))
     }
 
     fn is_fat(&self) -> bool {
@@ -771,10 +972,13 @@ impl Vault {
             let target = self.root.join(PROGRAM);
             // The running copy may be in the folder under another name, such as
             // "Droplock (1).exe". One lock on the door is enough.
+            // A copy that we put there earlier is replaced, so that it is never
+            // older than the vault, nor one that somebody tampered with.
             if let Ok(exe) = std::env::current_exe()
-                && !target.exists()
+                && (self.header.placed_program || fs::symlink_metadata(&target).is_err())
                 && !exe.parent().and_then(|p| fs::canonicalize(p).ok()).is_some_and(|p| p == self.root)
             {
+                let _ = fs::remove_file(&target);
                 self.header.placed_program = fs::copy(exe, target).is_ok();
             }
         }
@@ -782,7 +986,7 @@ impl Vault {
             let _ = self.place_sign();
         }
         self.header.state = State::Locked;
-        self.header.save(&self.dir)?;
+        self.save_header()?;
         platform::refresh_icon(&self.root);
         Ok(())
     }
@@ -792,7 +996,7 @@ impl Vault {
         if ini.exists() || self.root.parent().is_none() {
             return Ok(()); // Drives do not support folder icons.
         }
-        fs::write(self.dir.join("folder.ico"), FOLDER_ICON)?;
+        create_fresh(&self.dir.join("folder.ico"))?.write_all(FOLDER_ICON)?;
         fs::write(
             &ini,
             format!(
@@ -1025,7 +1229,7 @@ fn restore_file(
     progress.check()?;
     let tmp = tmp_dir.join(hex(&data.blob));
     let result = (|| {
-        let mut out = File::create(&tmp)?;
+        let mut out = create_fresh(&tmp)?;
         blob::decrypt(data_dir, master, data, &mut out, |n| progress.tick(n))?;
         out.sync_all()?;
         drop(out);
@@ -1094,4 +1298,45 @@ fn free_name(dir: &Path, name: &str) -> PathBuf {
         })
         .find(|p| fs::symlink_metadata(p).is_err())
         .expect("some name is free")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stops the switch to a new master key after each of its steps.
+    #[test]
+    fn an_interrupted_key_change_can_always_be_opened() {
+        let kdf = Kdf { memory_kib: 64, passes: 1, lanes: 1 };
+        let plain = Options { shred: false, place_program: false, sign: false, guard: false };
+        for steps in 0..=4 {
+            let tmp = tempfile::tempdir().unwrap();
+            let key = RecoveryKey::generate();
+            let mut v = Vault::create(tmp.path(), "pw", "", Some(&key), plain, kdf).unwrap();
+            let master = Key::generate();
+            if steps >= 1 {
+                v.write_index(&v.tree, &master, &["index.next"]).unwrap();
+            }
+            if steps >= 2 {
+                let old = fs::read(v.dir.join("vault.json")).unwrap();
+                v.header.wrap(&master, v.password_key.as_ref().unwrap(), v.recovery_key.as_ref());
+                v.master = master;
+                v.save_header().unwrap();
+                if steps == 2 {
+                    fs::write(v.dir.join("vault.bak"), old).unwrap();
+                }
+            }
+            if steps >= 4 {
+                v.write_index(&v.tree, &v.master, &["index"]).unwrap();
+            }
+            drop(v);
+            let v = Vault::open_with_recovery(tmp.path(), &key).unwrap();
+            assert!(v.warnings.is_empty(), "after step {steps}: {:?}", v.warnings);
+            drop(v);
+            let mut v = Vault::open(tmp.path(), "pw").unwrap();
+            fs::write(tmp.path().join("a"), b"1").unwrap();
+            v.lock(&Progress::default()).unwrap();
+            assert_eq!(v.unlock(&Progress::default()).unwrap().files, 1);
+        }
+    }
 }
