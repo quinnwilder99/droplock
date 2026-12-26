@@ -35,7 +35,8 @@ unsafe impl GlobalAlloc for Wiping {
 
 fn main() {
     droplock::platform::harden_process();
-    // More threads than this only make hard disks and USB sticks slower.
+    // For the parts of large files. Work on many files has its own threads, see
+    // `Disk::pool`.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
     let _ = rayon::ThreadPoolBuilder::new().num_threads(threads).build_global();
 

@@ -9,11 +9,13 @@
 //!   swapped between files or altered without detection.
 
 use crate::error::{Error, Result};
-use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce, Tag};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
+use ring::aead::{self, LessSafeKey, UnboundKey};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::mem::MaybeUninit;
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -110,15 +112,32 @@ impl Key {
     }
 }
 
-/// Seals and opens the chunks of a single blob.
+/// Seals and opens the chunks of a single blob. File contents go through
+/// `ring`, which computes the same AES-256-GCM as above several times faster.
 pub struct ChunkCipher {
-    cipher: Aes256Gcm,
+    /// Always initialized. `ring` does not erase its keys, so this is done
+    /// here; that needs memory which may lose its value before it is freed.
+    key: Box<MaybeUninit<LessSafeKey>>,
     id: [u8; 16],
+}
+
+const _: () = assert!(!std::mem::needs_drop::<LessSafeKey>());
+
+impl Drop for ChunkCipher {
+    fn drop(&mut self) {
+        std::slice::from_mut(&mut *self.key).zeroize();
+    }
 }
 
 impl ChunkCipher {
     pub fn new(master: &Key, id: [u8; 16]) -> Self {
-        ChunkCipher { cipher: master.derive("file", &id).cipher(), id }
+        let key = UnboundKey::new(&aead::AES_256_GCM, master.derive("file", &id).bytes()).expect("the key has 32 bytes");
+        ChunkCipher { key: Box::new(MaybeUninit::new(LessSafeKey::new(key))), id }
+    }
+
+    fn key(&self) -> &LessSafeKey {
+        // SAFETY: initialized in `new` and erased only when dropped.
+        unsafe { self.key.assume_init_ref() }
     }
 
     fn aad(&self, index: u64) -> [u8; 24] {
@@ -130,16 +149,26 @@ impl ChunkCipher {
 
     /// Replaces `out` with the sealed form of `plain`.
     pub fn seal(&self, index: u64, plain: &[u8], out: &mut Vec<u8>) {
-        debug_assert!(plain.len() <= CHUNK);
-        let nonce = random::<NONCE_LEN>();
         out.clear();
-        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&[0; NONCE_LEN]);
         out.extend_from_slice(plain);
+        out.extend_from_slice(&[0; TAG_LEN]);
+        self.seal_in_place(index, out);
+    }
+
+    /// Seals a chunk whose plaintext is already in the middle of `buf`, with
+    /// room for the nonce before it and for the tag after it.
+    pub fn seal_in_place(&self, index: u64, buf: &mut [u8]) {
+        debug_assert!(buf.len() <= SEALED_CHUNK);
+        let nonce = random::<NONCE_LEN>();
+        let (head, rest) = buf.split_at_mut(NONCE_LEN);
+        let (body, tail) = rest.split_at_mut(rest.len() - TAG_LEN);
         let tag = self
-            .cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &self.aad(index), &mut out[NONCE_LEN..])
+            .key()
+            .seal_in_place_separate_tag(aead::Nonce::assume_unique_for_key(nonce), aead::Aad::from(self.aad(index)), body)
             .expect("chunk is within AES-GCM limits");
-        out.extend_from_slice(&tag);
+        head.copy_from_slice(&nonce);
+        tail.copy_from_slice(tag.as_ref());
     }
 
     /// Decrypts `sealed` in place and returns the plaintext part of it.
@@ -148,16 +177,8 @@ impl ChunkCipher {
             return None;
         }
         let (nonce, rest) = sealed.split_at_mut(NONCE_LEN);
-        let (body, tag) = rest.split_at_mut(rest.len() - TAG_LEN);
-        self.cipher
-            .decrypt_in_place_detached(
-                Nonce::from_slice(nonce),
-                &self.aad(index),
-                body,
-                Tag::from_slice(tag),
-            )
-            .ok()?;
-        Some(body)
+        let nonce = aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
+        self.key().open_in_place(nonce, aead::Aad::from(self.aad(index)), rest).ok()
     }
 }
 
@@ -173,14 +194,16 @@ impl Kdf {
     pub const DEFAULT: Kdf = Kdf { memory_kib: 512 * 1024, passes: 3, lanes: 4 };
 
     /// At least the default, and more on fast computers, so that every guess
-    /// costs an attacker as much as one second of this computer's time.
+    /// costs an attacker as much as half a second of four of its cores.
     pub fn for_this_computer() -> Kdf {
+        // Timed with a quarter of the memory, to keep the user waiting less.
+        let probe = Kdf { memory_kib: Kdf::DEFAULT.memory_kib / 4, passes: 2, ..Kdf::DEFAULT };
         let start = std::time::Instant::now();
-        if Kdf::DEFAULT.derive("", &[0; 16]).is_err() {
+        if probe.derive("", &[0; 16]).is_err() {
             return Kdf::DEFAULT;
         }
-        let per_pass = start.elapsed().as_secs_f64() / f64::from(Kdf::DEFAULT.passes);
-        let passes = (1.0 / per_pass.max(0.001)) as u32;
+        let per_pass = start.elapsed().as_secs_f64() / f64::from(probe.passes) * 4.0;
+        let passes = (0.5 / per_pass.max(0.001)) as u32;
         Kdf { passes: passes.clamp(Kdf::DEFAULT.passes, 12), ..Kdf::DEFAULT }
     }
 
@@ -195,17 +218,46 @@ impl Kdf {
         let password: Zeroizing<String> = Zeroizing::new(password.nfc().collect());
         let params = argon2::Params::new(self.memory_kib, self.passes, self.lanes, Some(32))
             .map_err(|_| Error::Damaged("the key settings are invalid".into()))?;
-        // Reserved by hand, because a failed allocation would end the program.
-        let mut memory: Vec<argon2::Block> = Vec::new();
-        memory.try_reserve_exact(params.block_count()).map_err(|_| {
+        let mut memory = Blocks::new(params.block_count()).ok_or_else(|| {
             Error::Other(format!("This needs {} MB of free memory. Close some programs and try again.", self.memory_kib / 1024))
         })?;
-        memory.resize(params.block_count(), argon2::Block::default());
         let mut key = Key(Box::new([0; 32]));
         argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
             .hash_password_into_with_memory(password.as_bytes(), salt, &mut *key.0, &mut memory)
             .map_err(|e| Error::Other(format!("could not derive the key: {e}")))?;
         Ok(key)
+    }
+}
+
+/// Memory for the password function, straight from Windows and back to it. It
+/// is zero already, and Windows erases it before anyone else gets it, so half a
+/// gigabyte does not have to be filled twice. Running out of it is not fatal.
+struct Blocks {
+    start: std::ptr::NonNull<argon2::Block>,
+    count: usize,
+}
+
+impl Blocks {
+    fn new(count: usize) -> Option<Blocks> {
+        let size = count.checked_mul(size_of::<argon2::Block>())?;
+        let start = std::ptr::NonNull::new(crate::platform::alloc_pages(size)?.cast())?;
+        assert!(start.is_aligned());
+        Some(Blocks { start, count })
+    }
+}
+
+impl AsMut<[argon2::Block]> for Blocks {
+    fn as_mut(&mut self) -> &mut [argon2::Block] {
+        // SAFETY: owned by this value and large enough. A block is an array of
+        // integers, for which zero is valid.
+        unsafe { std::slice::from_raw_parts_mut(self.start.as_ptr(), self.count) }
+    }
+}
+
+impl Drop for Blocks {
+    fn drop(&mut self) {
+        // SAFETY: came from `alloc_pages` and is not used any more.
+        unsafe { crate::platform::free_pages(self.start.as_ptr().cast()) };
     }
 }
 
@@ -289,6 +341,28 @@ mod tests {
             bad[i] ^= 1;
             assert!(a.open(7, &mut bad).is_none(), "flip at {i} was not detected");
         }
+    }
+
+    /// Two independent implementations have to agree on the stored format.
+    #[test]
+    fn chunks_are_standard_aes_gcm() {
+        let master = Key::generate();
+        let ours = ChunkCipher::new(&master, [3; 16]);
+        let other = master.derive("file", &[3; 16]);
+        for len in [0, 1, 15, 16, 17, 255, 4096, 50_001, CHUNK] {
+            let plain: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+            let mut sealed = Vec::new();
+            ours.seal(5, &plain, &mut sealed);
+            assert_eq!(other.open(&ours.aad(5), &sealed).unwrap()[..], plain[..]);
+            assert_eq!(ours.open(6, &mut other.seal(&ours.aad(6), &plain)).unwrap(), &plain[..]);
+        }
+    }
+
+    /// The reference result for Argon2id from RFC 9106's reference program.
+    #[test]
+    fn password_function_is_standard_argon2id() {
+        let k = Kdf { memory_kib: 65536, passes: 2, lanes: 4 };
+        assert_eq!(hex(k.derive("password", b"somesalt").unwrap().bytes()), "1a9677b0afe81fda7b548895e7a1bfeb8668ffc19a530e37e088a668fab1c02a");
     }
 
     #[test]

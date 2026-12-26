@@ -104,7 +104,8 @@ A protected folder contains a hidden `.droplock` directory:
 - A random 256-bit master key encrypts everything. Each time an unlocked folder is locked
   again it gets a new one. Changing the password only wraps the current key again.
 - The password key comes from Argon2id (512 MB, 4 lanes, 128-bit salt), after Unicode NFC
-  normalization. The number of passes, 3 to 12, is chosen to take about a second.
+  normalization. The number of passes, 3 to 12, is chosen to keep four processor cores
+  busy for about half a second.
 - `vault.json` is authenticated with a key derived from the master key. If it was edited,
   its settings are ignored and Droplock says so. That can only be checked once the
   password is entered, so do not trust a hint that asks you to do something.
@@ -121,7 +122,9 @@ A protected folder contains a hidden `.droplock` directory:
   flow guard and overflow checks, and tested with randomly damaged and malicious files.
 
 An original is deleted only after its encrypted copy has been written to disk, read
-back and authenticated, and the index that refers to it has been saved.
+back and authenticated, and the index that refers to it has been saved. While Droplock
+works, hidden files called `.droplock-….tmp` can appear next to yours. If it is interrupted,
+it removes them the next time you lock or unlock the folder.
 
 ## Building
 

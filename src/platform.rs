@@ -5,11 +5,12 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::fs::{FileExt, FileTimesExt, MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use windows::Wdk::Storage::FileSystem::NtFlushBuffersFileEx;
 use windows::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, HANDLE, HWND};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -22,9 +23,11 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
-use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock, VirtualLock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualLock,
+};
 use windows::Win32::System::RemoteDesktop::*;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::SystemServices::PROCESS_MITIGATION_IMAGE_LOAD_POLICY;
@@ -45,6 +48,9 @@ use windows::core::{PCWSTR, PWSTR};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DELETE: u32 = 0x0001_0000;
 const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const FLUSH_FLAGS_FILE_DATA_ONLY: u32 = 1;
+const FLUSH_FLAGS_NO_SYNC: u32 = 2;
 const SHARE_READ_DELETE: u32 = 1 | 4;
 
 pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -162,17 +168,18 @@ fn move_file(from: &Path, to: &Path, flags: MOVE_FILE_FLAGS) -> io::Result<()> {
 
 /// Overwrites a file's contents before it is deleted. This defeats undelete
 /// tools on hard disks; SSDs and flash drives may keep old copies internally.
-pub fn overwrite(path: &Path) -> io::Result<()> {
-    let mut f = OpenOptions::new().write(true).open(path)?;
-    let len = f.metadata()?.len();
-    let zeros = vec![0u8; 1024 * 1024];
-    let mut left = len;
-    while left > 0 {
-        let n = left.min(zeros.len() as u64) as usize;
-        f.write_all(&zeros[..n])?;
-        left -= n as u64;
+/// `direct` must say whether the file was opened with [`open_to_discard`] so.
+pub fn overwrite(file: &File, len: u64, disk: Disk, direct: bool) -> io::Result<()> {
+    let len = if direct { len.next_multiple_of(PAGE as u64) } else { len };
+    let zeros = Pages::new(len.min(4 * 1024 * 1024) as usize);
+    let mut at = 0;
+    while at < len {
+        let n = (len - at).min(zeros.len() as u64) as usize;
+        write_at(file, &zeros[..n], at)?;
+        at += n as u64;
     }
-    f.sync_data()
+    // The file is about to be deleted, so only its contents matter.
+    disk.send(file, FLUSH_FLAGS_FILE_DATA_ONLY)
 }
 
 pub fn link_count(file: &File) -> io::Result<u32> {
@@ -180,6 +187,217 @@ pub fn link_count(file: &File) -> io::Result<u32> {
     // SAFETY: the handle is valid for the lifetime of `file`.
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(win)?;
     Ok(info.nNumberOfLinks)
+}
+
+/// Opens an original that is about to be moved away, overwritten and deleted,
+/// all through this one handle. Nobody else can write to it meanwhile.
+pub fn open_to_discard(path: &Path, direct: bool) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES.0)
+        .share_mode(SHARE_READ_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | if direct { FILE_FLAG_NO_BUFFERING.0 } else { 0 })
+        .open(path)
+}
+
+/// Creates a hidden file that can be renamed and changed through its handle.
+pub fn create_movable(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .create_new(true)
+        .write(true)
+        .attributes(FILE_ATTRIBUTE_HIDDEN.0)
+        .open(path)
+}
+
+fn set_info<T>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, info: *const T, size: usize) -> io::Result<()> {
+    // SAFETY: callers pass a live structure of the class' type and its size.
+    unsafe { SetFileInformationByHandle(HANDLE(file.as_raw_handle()), class, info.cast(), size as u32) }.map_err(win)
+}
+
+/// Renames an open file without ever replacing an existing one.
+pub fn rename_open(file: &File, to: &Path) -> io::Result<()> {
+    let name = wide(to);
+    let size = std::mem::offset_of!(FILE_RENAME_INFO, FileName) + size_of_val(&name[..]);
+    let mut buf = vec![0u64; size.max(size_of::<FILE_RENAME_INFO>()).div_ceil(8)];
+    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: the buffer is aligned and has room for the structure followed by
+    // the whole name. The fields left at zero mean "do not replace".
+    unsafe {
+        (*info).FileNameLength = ((name.len() - 1) * 2) as u32;
+        std::ptr::copy_nonoverlapping(name.as_ptr(), (&raw mut (*info).FileName).cast(), name.len());
+    }
+    set_info(file, FileRenameInfo, info, size_of_val(&buf[..]))
+}
+
+/// Deletes an open file. It is gone when the last handle is closed.
+pub fn delete_open(file: &File) -> io::Result<()> {
+    let flags = FILE_DISPOSITION_FLAG_DELETE.0
+        | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+        | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0;
+    let info = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_INFO_EX_FLAGS(flags) };
+    set_info(file, FileDispositionInfoEx, &info, size_of_val(&info)).or_else(|_| {
+        // File systems other than NTFS know only the older way.
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        set_info(file, FileDispositionInfo, &info, size_of_val(&info))
+    })
+}
+
+/// Restores times and attributes of an open file.
+pub fn apply_meta_open(file: &File, meta: &Meta) -> io::Result<()> {
+    let time = |t: u64| t.min(i64::MAX as u64) as i64; // Zero leaves it as it is.
+    let info = FILE_BASIC_INFO {
+        CreationTime: time(meta.created),
+        LastWriteTime: time(meta.modified),
+        FileAttributes: if meta.attrs == 0 { FILE_ATTRIBUTE_NORMAL.0 } else { meta.attrs },
+        ..Default::default()
+    };
+    set_info(file, FileBasicInfo, &info, size_of_val(&info))
+}
+
+/// Whether an open file may have alternate data streams. Much cheaper than
+/// [`read_streams`], and the answer is no for almost every file.
+pub fn may_have_streams(file: &File) -> bool {
+    let mut buf = [0u64; 64];
+    // SAFETY: the buffer is aligned and passed with its real size.
+    let got = unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileStreamInfo,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+        )
+    };
+    // SAFETY: after success the buffer starts with this structure.
+    let first = unsafe { &*buf.as_ptr().cast::<FILE_STREAM_INFO>() };
+    // The contents themselves are listed as `::$DATA`, which has 7 characters.
+    got.is_err() || first.NextEntryOffset != 0 || first.StreamNameLength != 14
+}
+
+// --- Fast and safe writing -------------------------------------------------
+
+/// Unbuffered access needs memory and offsets that are multiples of this.
+pub const PAGE: usize = 4096;
+
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct Page([u8; PAGE]);
+
+/// Page-aligned memory, erased when dropped.
+pub struct Pages(Vec<Page>);
+
+impl Pages {
+    pub fn new(len: usize) -> Self {
+        Pages(vec![Page([0; PAGE]); len.div_ceil(PAGE)])
+    }
+}
+
+impl std::ops::Deref for Pages {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: pages are plain bytes without gaps.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), self.0.len() * PAGE) }
+    }
+}
+
+impl std::ops::DerefMut for Pages {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above, and any byte is valid.
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), self.0.len() * PAGE) }
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut **self);
+    }
+}
+
+/// What the disk below a folder allows.
+#[derive(Clone, Copy, Debug)]
+pub struct Disk {
+    /// Many files can be made durable together. This relies on a journal: a
+    /// full flush of a later file also completes everything before it.
+    pub together: bool,
+    /// Large files are fastest without the Windows cache. On slower disks the
+    /// cache saves reading everything again for the check after writing.
+    pub direct: bool,
+}
+
+impl Disk {
+    pub fn of(path: &Path) -> Disk {
+        let ntfs = file_system(path).is_ok_and(|fs| fs == "NTFS");
+        Disk { together: ntfs, direct: ntfs && bus_type(path).is_ok_and(|b| b == BusTypeNvme) }
+    }
+
+    /// Threads for work on many files. Fast disks take many requests at once, and
+    /// each thread mostly waits for Windows and the virus scanner. More threads
+    /// than this only make hard disks and USB sticks slower.
+    pub fn pool(self) -> io::Result<rayon::ThreadPool> {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let threads = if self.direct { (2 * cores).clamp(8, 64) } else { cores.min(8) };
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)
+    }
+
+    /// Sends a file to the disk. If `together` is set, it is certain to be
+    /// there only after a full flush (`sync_all`) of a file written later.
+    /// Without `together` it is certain at once.
+    pub fn settle(self, file: &File) -> io::Result<()> {
+        self.send(file, FLUSH_FLAGS_NO_SYNC)
+    }
+
+    fn send(self, file: &File, flags: u32) -> io::Result<()> {
+        if self.together {
+            let mut status = IO_STATUS_BLOCK::default();
+            // SAFETY: the handle is live, and this operation has no parameters.
+            let result = unsafe {
+                NtFlushBuffersFileEx(HANDLE(file.as_raw_handle()), flags, std::ptr::null(), 0, &mut status)
+            };
+            if result.is_ok() {
+                return Ok(());
+            }
+        }
+        file.sync_all()
+    }
+}
+
+/// Another handle to the same open file, without a shared position.
+pub fn reopen(file: &File, write: bool, direct: bool) -> io::Result<File> {
+    let access = if write { GENERIC_WRITE } else { GENERIC_READ };
+    let flags = if direct { FILE_FLAG_NO_BUFFERING } else { FILE_FLAG_SEQUENTIAL_SCAN };
+    // SAFETY: the handle is live; the new one is owned by the returned file.
+    unsafe {
+        let handle = ReOpenFile(HANDLE(file.as_raw_handle()), access, FILE_SHARE_MODE(7), flags).map_err(win)?;
+        Ok(File::from_raw_handle(handle.0))
+    }
+}
+
+pub fn write_at(file: &File, mut data: &[u8], mut offset: u64) -> io::Result<()> {
+    while !data.is_empty() {
+        let n = file.seek_write(data, offset)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        data = &data[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+/// Reads until `buf` is full or the file ends.
+pub fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match file.seek_read(&mut buf[n..], offset + n as u64) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // At the end of the file, unbuffered reads stop between two
+            // blocks. Reading on from there reports one of these errors.
+            Err(e) if e.raw_os_error() == Some(38) || e.raw_os_error() == Some(87) && n % PAGE != 0 => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
 }
 
 const MAX_STREAM: u64 = 4 * 1024 * 1024;
@@ -226,7 +444,9 @@ pub fn read_streams(path: &Path) -> io::Result<Vec<Stream>> {
 }
 
 pub fn write_stream(path: &Path, stream: &Stream) -> io::Result<()> {
-    fs::write(stream_path(path, &stream.name), &stream.data)
+    let mut f = File::create(stream_path(path, &stream.name))?;
+    f.write_all(&stream.data)?;
+    f.sync_all()
 }
 
 fn stream_path(path: &Path, name: &str) -> OsString {
@@ -325,6 +545,11 @@ pub fn can_guard(path: &Path) -> bool {
 }
 
 fn is_internal(path: &Path) -> io::Result<bool> {
+    bus_type(path).map(|bus| ![BusTypeUsb, BusType1394, BusTypeSd, BusTypeMmc].contains(&bus))
+}
+
+/// How the disk that holds `path` is connected.
+fn bus_type(path: &Path) -> io::Result<STORAGE_BUS_TYPE> {
     let mut mount = [0u16; 512];
     let mut volume = [0u16; 64];
     // SAFETY: all buffers are passed with their real lengths.
@@ -344,7 +569,7 @@ fn is_internal(path: &Path) -> io::Result<bool> {
     let mut got = 0;
     // SAFETY: both buffers are passed with their real sizes, and `out` is
     // aligned and large enough for the fixed part of the descriptor.
-    let bus = unsafe {
+    unsafe {
         DeviceIoControl(
             HANDLE(device.as_raw_handle()),
             IOCTL_STORAGE_QUERY_PROPERTY,
@@ -356,9 +581,8 @@ fn is_internal(path: &Path) -> io::Result<bool> {
             None,
         )
         .map_err(win)?;
-        (*out.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()).BusType
-    };
-    Ok(![BusTypeUsb, BusType1394, BusTypeSd, BusTypeMmc].contains(&bus))
+        Ok((*out.as_ptr().cast::<STORAGE_DEVICE_DESCRIPTOR>()).BusType)
+    }
 }
 
 /// Adds or removes a rule that stops everyone from deleting the vault's files.
@@ -512,6 +736,20 @@ fn restrict_process() -> io::Result<()> {
 pub fn keep_in_memory<T>(value: &T) {
     // SAFETY: the range is one live object.
     let _ = unsafe { VirtualLock(std::ptr::from_ref(value).cast(), size_of::<T>()) };
+}
+
+/// Gets zeroed memory directly from Windows.
+pub fn alloc_pages(size: usize) -> Option<*mut u8> {
+    // SAFETY: asks for new memory and touches nothing else.
+    let start = unsafe { VirtualAlloc(None, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    (!start.is_null()).then_some(start.cast())
+}
+
+/// # Safety
+/// `start` must come from [`alloc_pages`] and must not be used afterwards.
+pub unsafe fn free_pages(start: *mut u8) {
+    // SAFETY: promised by the caller.
+    let _ = unsafe { VirtualFree(start.cast(), 0, MEM_RELEASE) };
 }
 
 /// Hides a window from screenshots, screen sharing and Windows Recall.

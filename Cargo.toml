@@ -14,8 +14,9 @@ path = "src/main.rs"
 
 [dependencies]
 aes-gcm = { version = "0.10", features = ["zeroize"] }
-argon2 = { version = "0.5", features = ["zeroize"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "parallel", "zeroize"] }
 hkdf = "0.12"
+ring = "0.17"
 sha2 = "0.10"
 unicode-normalization = "0.1"
 zeroize = { version = "1", features = ["derive"] }
@@ -31,6 +32,7 @@ raw-window-handle = "0.6"
 zxcvbn = "3"
 winfsp = "0.13"
 windows = { version = "0.61", features = [
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

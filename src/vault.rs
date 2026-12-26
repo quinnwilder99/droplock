@@ -8,8 +8,11 @@
 //!   index.bak       copy of index
 //!   index.next      only while the master key is being changed
 //!   data/ab/ab12…   encrypted file contents
-//!   trash/, tmp/    only used while working
 //! ```
+//!
+//! While working, a readable file on its way in or out is called
+//! `.droplock-ab12….tmp`, next to its final place: Windows renames files within
+//! a directory many times faster than it moves them to another one.
 //!
 //! The rule that keeps data safe: at every moment, each file exists completely
 //! either as plaintext or as a flushed and verified encrypted copy that a
@@ -20,19 +23,21 @@
 use crate::blob;
 use crate::crypto::{Kdf, Key, RecoveryKey, hex, random, unhex};
 use crate::error::{Context, Error, Result};
-use crate::platform;
+use crate::platform::{self, Disk};
 use crate::tree::{ATTR_READONLY, FileData, Kind, Meta, NodeId, ROOT, Tree};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 pub const VAULT_DIR: &str = ".droplock";
 pub const PROGRAM: &str = "Droplock.exe";
+const WORK_PREFIX: &str = ".droplock-";
 const SIGN_FILE: &str = "desktop.ini";
 const SIGN_MARK: &str = "[Droplock]";
 /// Version 1 had no generation number and no padding.
@@ -197,6 +202,12 @@ fn check_layout(dir: &Path) -> Result<()> {
 /// The names Droplock gives to data files: 32 hexadecimal digits.
 fn is_blob_name(name: &std::ffi::OsStr) -> bool {
     name.to_str().is_some_and(|n| n.len() == 32 && unhex(n).is_some())
+}
+
+/// What a readable file is called while it is being restored or destroyed. If
+/// its blob is still in the index, such a file is not needed and can be deleted.
+fn work_name(blob: &[u8; 16]) -> String {
+    format!("{WORK_PREFIX}{}.tmp", hex(blob))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -424,7 +435,8 @@ pub struct Vault {
     /// The main index was unreadable and its backup is in use.
     pub from_backup: bool,
     guarded: bool,
-    _lock: File,
+    disk: Disk,
+    lock: File,
 }
 
 impl std::fmt::Debug for Vault {
@@ -508,7 +520,8 @@ impl Vault {
                 tree: Tree::default(),
                 from_backup: false,
                 guarded: false,
-                _lock: lock,
+                disk: Disk::of(&root),
+                lock,
             };
             vault.save_index(&vault.tree)?;
             vault.save_header()?;
@@ -604,6 +617,7 @@ impl Vault {
         }
         let guarded = header.options.guard && platform::can_guard(&root);
         Ok(Vault {
+            disk: Disk::of(&root),
             root,
             dir,
             header,
@@ -615,7 +629,7 @@ impl Vault {
             tree,
             from_backup,
             guarded,
-            _lock: lock,
+            lock,
         })
     }
 
@@ -696,6 +710,13 @@ impl Vault {
         Ok(())
     }
 
+    /// Makes everything durable that was sent to the disk before, see
+    /// [`Disk::settle`]. Saving the index has the same effect.
+    fn flush_all(&self) -> io::Result<()> {
+        self.lock.seek_write(&[0], 0)?;
+        self.lock.sync_all()
+    }
+
     /// Makes the vault writable and clears leftovers of interrupted work.
     pub(crate) fn begin_work(&mut self) -> Result<()> {
         if self.guarded {
@@ -703,11 +724,13 @@ impl Vault {
             self.guarded = false;
         }
         check_layout(&self.dir)?;
+        self.clear_unfinished();
+        // Where earlier versions kept such files.
         for name in ["trash", "tmp"] {
             let dir = self.dir.join(name);
             if let Ok(entries) = fs::read_dir(&dir) {
                 for e in entries.flatten().filter(|e| is_blob_name(&e.file_name())) {
-                    destroy(&e.path(), self.header.options.shred);
+                    destroy(&e.path(), self.header.options.shred, self.disk);
                 }
                 let _ = fs::remove_dir(&dir);
             }
@@ -726,6 +749,32 @@ impl Vault {
             }
         }
         Ok(())
+    }
+
+    /// Deletes what interrupted work left between the user's files. The names
+    /// contain random numbers from the index, so they can only be our own.
+    fn clear_unfinished(&self) {
+        let known: HashSet<String> = self.tree.files().map(|(_, _, f)| work_name(&f.blob)).collect();
+        if known.is_empty() {
+            return;
+        }
+        let mut paths: BTreeMap<NodeId, PathBuf> = BTreeMap::from([(ROOT, self.root.clone())]);
+        for id in self.tree.dirs() {
+            let node = self.tree.get(id).expect("listed above");
+            // Not through links, and not where the directory does not exist.
+            if let Some(path) = paths.get(&node.parent).map(|p| p.join(&node.name))
+                && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+            {
+                paths.insert(id, path);
+            }
+        }
+        for dir in paths.values() {
+            for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if e.file_name().to_str().is_some_and(|n| known.contains(n)) {
+                    destroy(&e.path(), self.header.options.shred, self.disk);
+                }
+            }
+        }
     }
 
     /// Puts protection against deletion back.
@@ -786,6 +835,11 @@ impl Vault {
 
     /// Encrypts everything in the folder that is not encrypted yet.
     pub fn lock(&mut self, progress: &Progress) -> Result<Report> {
+        self.disk.pool().context(|| "start the work".into())?.install(|| self.lock_all(progress))
+    }
+
+    fn lock_all(&mut self, progress: &Progress) -> Result<Report> {
+        self.clear_unfinished();
         let scan = scan(&self.root)?;
         progress.begin(scan.count() as u64, scan.bytes());
         self.preflight(&scan)?;
@@ -866,9 +920,9 @@ impl Vault {
             }
             let (batch, rest) = take_batch(files, self.batch_bytes(), |f| f.size);
             files = rest;
-            let (data_dir, master) = (self.data_dir(), &self.master);
+            let (data_dir, master, disk) = (self.data_dir(), &self.master, self.disk);
             let sealed: Vec<io::Result<Sealed>> =
-                batch.par_iter().map(|f| seal_file(&data_dir, master, f, progress)).collect();
+                each_file(batch, |f| f.size, |f| seal_file(&data_dir, master, f, disk, progress));
 
             let mut cancelled = false;
             let mut old_blobs = Vec::new();
@@ -890,13 +944,21 @@ impl Vault {
             self.delete_blobs(&old_blobs);
 
             // The encrypted copies are safe now; the originals can go.
-            let trash = self.dir.join("trash");
-            fs::create_dir_all(&trash).context(|| "create a work folder".into())?;
             let shred = self.header.options.shred;
-            let failed: Vec<_> = done
-                .par_iter()
-                .filter_map(|(f, s)| discard_original(&trash, f, s, shred).err().map(|e| (f, e)))
-                .collect();
+            let taken: Vec<io::Result<Taken>> =
+                done.par_iter().map(|(f, s)| take_original(f, s, shred && disk.direct)).collect();
+            if shred && disk.together {
+                // A power failure must never bring back an overwritten file
+                // under its old name: it would pass for the newest version.
+                self.flush_all().context(|| "finish moving the originals".into())?;
+            }
+            let removed = each_file(
+                &taken.into_iter().map(Some).map(parking_lot::Mutex::new).zip(&done).collect::<Vec<_>>(),
+                |(_, (f, _))| f.size,
+                |(taken, _)| taken.lock().take().expect("used once").and_then(|t| t.destroy(shred, disk)),
+            );
+            let failed: Vec<_> =
+                done.iter().zip(removed).filter_map(|((f, _), r)| r.err().map(|e| (f, e))).collect();
             for (f, e) in &failed {
                 report.problems.push((
                     platform::display_path(&f.path),
@@ -906,7 +968,6 @@ impl Vault {
             hard_links += done.iter().filter(|(_, s)| s.links > 1).count();
             report.files += (done.len() - failed.len()) as u64;
             report.bytes += done.iter().map(|(_, s)| s.data.size).sum::<u64>();
-            let _ = fs::remove_dir(&trash);
             if cancelled {
                 return Err(Error::Cancelled);
             }
@@ -1034,6 +1095,10 @@ impl Vault {
     /// Decrypts everything back into the folder. The empty vault stays, so the
     /// folder can be locked again with the same password.
     pub fn unlock(&mut self, progress: &Progress) -> Result<Report> {
+        self.disk.pool().context(|| "start the work".into())?.install(|| self.unlock_all(progress))
+    }
+
+    fn unlock_all(&mut self, progress: &Progress) -> Result<Report> {
         let (count, bytes) = self.tree.totals();
         progress.begin(count, bytes);
         let largest = self.tree.files().map(|(_, _, f)| f.size).max().unwrap_or(0);
@@ -1065,8 +1130,6 @@ impl Vault {
             paths.insert(*id, path);
         }
 
-        let tmp = self.dir.join("tmp");
-        fs::create_dir_all(&tmp).context(|| "create a work folder".into())?;
         let mut files: Vec<(NodeId, String, PathBuf, Meta, FileData)> = self
             .tree
             .files()
@@ -1080,13 +1143,14 @@ impl Vault {
             }
             let (batch, rest) = take_batch(files, self.batch_bytes(), |f| f.4.size);
             files = rest;
-            let (data_dir, master) = (self.data_dir(), &self.master);
-            let results: Vec<io::Result<Placed>> = batch
-                .par_iter()
-                .map(|(_, name, dir, meta, data)| {
-                    restore_file(&data_dir, master, &tmp, dir, name, meta, data, progress)
-                })
-                .collect();
+            let (data_dir, master, disk) = (self.data_dir(), &self.master, self.disk);
+            let results: Vec<io::Result<Placed>> = each_file(
+                batch,
+                |f| f.4.size,
+                |(_, name, dir, meta, data)| {
+                    restore_file(&data_dir, master, dir, name, meta, data, disk, progress)
+                },
+            );
             let mut cancelled = false;
             let mut blobs = Vec::new();
             for ((id, name, dir, _, data), result) in batch.iter().zip(results) {
@@ -1117,7 +1181,6 @@ impl Vault {
                 return Err(Error::Cancelled);
             }
         }
-        let _ = fs::remove_dir(&tmp);
         // Deepest first, so writing children does not touch the parents again.
         for id in dirs.iter().rev() {
             let meta = self.tree.get(*id).expect("listed above").meta;
@@ -1171,44 +1234,119 @@ fn take_batch<T>(files: &[T], budget: u64, size: impl Fn(&T) -> u64) -> (&[T], &
     files.split_at(n.max(1))
 }
 
+/// Runs `work` for every file, in parallel. A large file keeps many cores busy
+/// by itself, so only two of those run at once, next to the small ones. They
+/// get threads of their own, whose parallel parts run in the global pool. In
+/// the pool of the small files they would have to wait for all of those.
+fn each_file<T: Sync, R: Send + Sync>(
+    files: &[T],
+    size: impl Fn(&T) -> u64 + Sync,
+    work: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let results: Vec<OnceLock<R>> = files.iter().map(|_| OnceLock::new()).collect();
+    let run = |i: usize| {
+        let _ = results[i].set(work(&files[i]));
+    };
+    let (large, small): (Vec<usize>, Vec<usize>) = (0..files.len()).partition(|i| size(&files[*i]) >= blob::LARGE);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..large.len().min(2) {
+            s.spawn(|| {
+                while let Some(i) = large.get(next.fetch_add(1, Relaxed)) {
+                    run(*i);
+                }
+            });
+        }
+        small.par_iter().for_each(|i| run(*i));
+    });
+    results.into_iter().map(|r| r.into_inner().expect("every file was worked on")).collect()
+}
+
 struct Sealed {
     data: FileData,
     links: u32,
     modified: u64,
 }
 
-fn seal_file(data_dir: &Path, master: &Key, file: &FoundFile, progress: &Progress) -> io::Result<Sealed> {
+fn seal_file(data_dir: &Path, master: &Key, file: &FoundFile, disk: Disk, progress: &Progress) -> io::Result<Sealed> {
     progress.check()?;
-    let mut src = platform::open_exclusive(&file.path)?;
+    let src = platform::open_exclusive(&file.path)?;
     let modified = src.metadata()?.last_write_time();
-    let streams = platform::read_streams(&file.path)?;
+    let streams = if platform::may_have_streams(&src) { platform::read_streams(&file.path)? } else { Vec::new() };
     let mut data = FileData { streams, ..FileData::empty() };
-    data.size = blob::encrypt(data_dir, master, data.blob, &mut src, |n| progress.tick(n))?;
+    data.size = blob::encrypt(data_dir, master, data.blob, &src, disk, |n| progress.tick(n))?;
     data.valid = data.size;
     progress.done_files.fetch_add(1, Relaxed);
     Ok(Sealed { data, links: platform::link_count(&src)?, modified })
 }
 
-/// Moves an original out of sight, makes sure it is still the version that was
-/// encrypted, and deletes it.
-fn discard_original(trash: &Path, file: &FoundFile, sealed: &Sealed, shred: bool) -> io::Result<()> {
-    let target = trash.join(hex(&sealed.data.blob));
+/// An original that was renamed, see [`work_name`].
+enum Taken {
+    /// Still open, and nobody else can write to it.
+    Open { file: File, path: PathBuf, size: u64, links: u32, direct: bool },
+    Moved(PathBuf),
+}
+
+impl Taken {
+    fn destroy(self, shred: bool, disk: Disk) -> io::Result<()> {
+        let path = match self {
+            Taken::Open { file, path, size, links, direct } => {
+                // Overwriting a hard link would destroy the copy under its other name.
+                if shred && links == 1 {
+                    let _ = platform::overwrite(&file, size, disk, direct);
+                }
+                let deleted = platform::delete_open(&file);
+                drop(file);
+                if deleted.is_err() {
+                    let _ = fs::remove_file(&path);
+                }
+                path
+            }
+            Taken::Moved(path) => {
+                destroy(&path, shred, disk);
+                path
+            }
+        };
+        if path.exists() { Err(io::Error::other("it could not be deleted")) } else { Ok(()) }
+    }
+}
+
+/// Renames an original and makes sure that it is still the version
+/// that was encrypted.
+fn take_original(file: &FoundFile, sealed: &Sealed, direct: bool) -> io::Result<Taken> {
+    const REPARSE_POINT: u32 = 0x400;
+    let target = file.path.with_file_name(work_name(&sealed.data.blob));
+    let same = |md: &fs::Metadata| md.last_write_time() == sealed.modified && md.file_size() == sealed.data.size;
+    let direct = direct && sealed.data.size >= blob::LARGE;
+    // Fails for example for read-only files. Those go the slower way below.
+    if let Ok(open) = platform::open_to_discard(&file.path, direct)
+        && let Ok(md) = open.metadata()
+        && md.file_attributes() & REPARSE_POINT == 0
+        && same(&md)
+        && let Ok(links) = platform::link_count(&open)
+        && platform::rename_open(&open, &target).is_ok()
+    {
+        return Ok(Taken::Open { file: open, path: target, size: sealed.data.size, links, direct });
+    }
     platform::move_new(&file.path, &target)?;
     let md = fs::symlink_metadata(&target)?;
-    if md.last_write_time() != sealed.modified || md.file_size() != sealed.data.size {
+    if !same(&md) {
         platform::move_new(&target, &file.path)?;
         return Err(io::Error::other("it was changed by another program meanwhile"));
     }
-    destroy(&target, shred);
-    if target.exists() { Err(io::Error::other("it could not be deleted")) } else { Ok(()) }
+    Ok(Taken::Moved(target))
 }
 
-fn destroy(path: &Path, shred: bool) {
+fn destroy(path: &Path, shred: bool, disk: Disk) {
     let _ = platform::set_attrs(path, 0);
     // Overwriting a hard link would destroy the copy under its other name.
     let only_name = || File::open(path).and_then(|f| platform::link_count(&f)).is_ok_and(|n| n == 1);
-    if shred && only_name() {
-        let _ = platform::overwrite(path);
+    if shred
+        && only_name()
+        && let Ok(file) = File::options().write(true).open(path)
+        && let Ok(md) = file.metadata()
+    {
+        let _ = platform::overwrite(&file, md.len(), disk, false);
     }
     let _ = fs::remove_file(path);
 }
@@ -1222,43 +1360,51 @@ struct Placed {
 fn restore_file(
     data_dir: &Path,
     master: &Key,
-    tmp_dir: &Path,
     dir: &Path,
     name: &str,
     meta: &Meta,
     data: &FileData,
+    disk: Disk,
     progress: &Progress,
 ) -> io::Result<Placed> {
     progress.check()?;
-    let tmp = tmp_dir.join(hex(&data.blob));
+    let tmp = dir.join(work_name(&data.blob));
     let result = (|| {
-        let mut out = create_fresh(&tmp)?;
-        blob::decrypt(data_dir, master, data, &mut out, |n| progress.tick(n))?;
-        out.sync_all()?;
-        drop(out);
+        let out = platform::create_movable(&tmp).or_else(|e| {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+            fs::remove_file(&tmp)?;
+            platform::create_movable(&tmp)
+        })?;
+        blob::decrypt(data_dir, master, data, &out, disk, |n| progress.tick(n))?;
         let lost_streams = data.streams.iter().any(|s| platform::write_stream(&tmp, s).is_err());
-        platform::apply_meta(&tmp, meta)?;
+        disk.settle(&out)?;
+        platform::apply_meta_open(&out, meta)?;
 
         let target = dir.join(name);
-        let renamed = match platform::move_new(&tmp, &target) {
+        let renamed = match platform::rename_open(&out, &target) {
             Ok(()) => None,
             // 80 and 183: the name exists already.
             Err(e) if matches!(e.raw_os_error(), Some(80 | 183)) => {
                 if same_contents(&tmp, &target)? {
                     // Left over from an interrupted run.
+                    drop(out);
                     platform::set_attrs(&tmp, 0)?;
                     fs::remove_file(&tmp)?;
-                    None
+                    platform::set_attrs(&target, meta.attrs)?;
+                    progress.done_files.fetch_add(1, Relaxed);
+                    return Ok(Placed { renamed: None, lost_streams });
                 } else {
                     let other = free_name(dir, name);
-                    platform::move_new(&tmp, &other)?;
+                    platform::rename_open(&out, &other)?;
                     Some(other)
                 }
             }
             Err(e) => return Err(e),
         };
         // Moving a file sets its archive attribute, so this comes last.
-        platform::set_attrs(renamed.as_ref().unwrap_or(&target), meta.attrs)?;
+        platform::apply_meta_open(&out, meta)?;
         progress.done_files.fetch_add(1, Relaxed);
         Ok(Placed { renamed, lost_streams })
     })();
@@ -1340,6 +1486,51 @@ mod tests {
             fs::write(tmp.path().join("a"), b"1").unwrap();
             v.lock(&Progress::default()).unwrap();
             assert_eq!(v.unlock(&Progress::default()).unwrap().files, 1);
+        }
+    }
+
+    /// What a crash leaves behind must be removed, must not replace the good
+    /// copy, and must not be confused with the user's own files.
+    #[test]
+    fn leftovers_of_a_crash_are_cleared() {
+        for unlock_first in [false, true] {
+            for shred in [false, true] {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = tmp.path();
+                fs::create_dir(root.join("sub")).unwrap();
+                fs::write(root.join("sub").join("b.txt"), b"second").unwrap();
+                let mut v = locked(root, "pw", b"first");
+                v.header.options.shred = shred;
+                v.set_state(State::Busy).unwrap();
+                fs::create_dir(root.join("sub")).unwrap();
+                let mut left = Vec::new();
+                for (_, node, f) in v.tree.files() {
+                    let dir = if node.name == "b.txt" { root.join("sub") } else { root.to_owned() };
+                    left.push(dir.join(work_name(&f.blob)));
+                }
+                for path in &left {
+                    fs::write(path, [0; 5]).unwrap(); // Overwritten already, or not complete yet.
+                }
+                let own = [root.join(work_name(&[7; 16])), root.join("sub").join(".droplock-notes.tmp")];
+                for path in &own {
+                    fs::write(path, b"the user's").unwrap();
+                }
+                drop(v);
+                let mut v = Vault::open(root, "pw").unwrap();
+                if !unlock_first {
+                    let report = v.lock(&Progress::default()).unwrap();
+                    assert_eq!((report.files, report.problems.len()), (2, 0));
+                    assert_eq!(v.totals().0, 4);
+                    assert!(!own[0].exists());
+                }
+                let report = v.unlock(&Progress::default()).unwrap();
+                assert!(report.problems.is_empty() && report.notes.is_empty(), "{report:?}");
+                assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"first");
+                assert_eq!(fs::read(root.join("sub").join("b.txt")).unwrap(), b"second");
+                assert!(left.iter().all(|p| !p.exists()));
+                assert!(own.iter().all(|p| fs::read(p).unwrap() == b"the user's"));
+                assert_eq!(fs::read_dir(root).unwrap().count(), 4);
+            }
         }
     }
 

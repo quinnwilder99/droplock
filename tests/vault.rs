@@ -423,14 +423,16 @@ fn killed_at_any_moment() {
             s.spawn(move || {
                 let tmp = tempfile::tempdir().unwrap();
                 let root = tmp.path();
-                for i in 0..40 {
-                    put(root, &format!("d{}/f{i}.bin", i % 5), &noise(i * 3000, i as u64 + 1));
+                for i in 0..150 {
+                    put(root, &format!("d{}/f{i}.bin", i % 5), &noise(i * 800, i as u64 + 1));
                 }
+                // Large files are processed in another way.
+                put(root, "large.bin", &noise(18 << 20, 5));
                 let contents =
                     |s: Snapshot| s.into_iter().map(|(k, v)| (k, v.2)).collect::<BTreeMap<_, _>>();
                 let before = contents(snapshot(root));
                 drop(create(root, Options { shred: true, ..PLAIN }));
-                let mut partial = 0;
+                let (mut busy, mut partial) = (0, 0);
                 for round in 0..12u64 {
                     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                         .args(["child_process", "--exact", "--nocapture"])
@@ -451,16 +453,17 @@ fn killed_at_any_moment() {
 
                     let mut v = Vault::open(root, PW).unwrap();
                     let n = v.totals().0;
+                    busy += u64::from(v.header.state == State::Busy);
                     partial += u64::from(n > 0 && v.header.state == State::Busy);
                     if round % 2 == 0 {
                         v.lock(&Progress::default()).unwrap();
-                        assert_eq!(v.totals().0, 40);
+                        assert_eq!(v.totals().0, 151);
                     }
                     let report = v.unlock(&Progress::default()).unwrap();
                     assert!(report.problems.is_empty() && report.notes.is_empty(), "{report:?}");
                     assert_eq!(contents(snapshot(root)), before, "worker {worker} round {round} after {wait} ms");
                 }
-                println!("worker {worker}: {partial} of 12 kills landed mid-operation");
+                println!("worker {worker}: {busy} of 12 kills landed mid-operation, {partial} with files on both sides");
             });
         }
     });

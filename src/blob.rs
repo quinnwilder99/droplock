@@ -1,12 +1,14 @@
 //! Encrypted file contents. A blob is a plain sequence of sealed chunks:
 //! chunk `i` starts at `i * SEALED_CHUNK` and holds up to `CHUNK` bytes.
 
-use crate::crypto::{CHUNK, ChunkCipher, Key, OVERHEAD, SEALED_CHUNK, hex};
+use crate::crypto::{CHUNK, ChunkCipher, Key, NONCE_LEN, OVERHEAD, SEALED_CHUNK, TAG_LEN, hex};
+use crate::platform::{self, Disk, PAGE, Pages};
 use crate::tree::{BlobId, FileData};
+use rayon::prelude::*;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::windows::fs::FileExt;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use zeroize::Zeroizing;
 
 pub fn path(data_dir: &Path, id: &BlobId) -> PathBuf {
@@ -36,113 +38,330 @@ pub fn damaged() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "the encrypted data was altered or damaged")
 }
 
-fn read_full(src: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match src.read(&mut buf[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(n)
+/// Files from this size on are encrypted by several cores at once.
+pub const LARGE: u64 = 8 * 1024 * 1024;
+
+/// How to walk through a file: in windows of `groups` pieces that are worked on
+/// in parallel, each of `chunks` chunks.
+#[derive(Clone, Copy)]
+struct Plan {
+    groups: usize,
+    chunks: usize,
+    /// Bypass the Windows cache.
+    direct: bool,
 }
 
-/// Encrypts all of `src` into a new blob, flushes it to disk, then reads it
-/// back and authenticates every chunk. Returns the number of plaintext bytes.
-/// `tick` is called with the bytes done per chunk and may abort with an error.
-pub fn encrypt(
-    data_dir: &Path,
-    master: &Key,
-    id: BlobId,
-    src: &mut File,
-    mut tick: impl FnMut(u64) -> io::Result<()>,
-) -> io::Result<u64> {
-    let cipher = ChunkCipher::new(master, id);
-    let mut plain = Zeroizing::new(vec![0u8; CHUNK]);
-    let mut sealed = Vec::with_capacity(SEALED_CHUNK);
-    let mut size = 0u64;
-    let mut index = 0u64;
-    let mut n = read_full(src, &mut plain)?;
-    if n == 0 {
-        return Ok(0); // Empty files have no blob.
+impl Plan {
+    fn new(len: u64, disk: Disk) -> Plan {
+        if len >= LARGE {
+            Plan { groups: 4, chunks: 64, direct: disk.direct }
+        } else {
+            Plan { groups: 1, chunks: 16, direct: false }
+        }
     }
-    let path = path(data_dir, &id);
-    fs::create_dir_all(path.parent().expect("blobs live in a subdirectory"))?;
-    let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
-    let result = (|| {
-        while n > 0 {
-            size += n as u64;
-            if n < CHUNK {
-                plain[n..].fill(0);
-                n = (padded(size) - index * CHUNK as u64).min(CHUNK as u64) as usize;
+
+    fn is_wide(&self) -> bool {
+        self.groups > 1
+    }
+
+    /// Start of the block that has to be written for a byte at `offset`.
+    fn floor(&self, offset: u64) -> u64 {
+        if self.direct { offset - offset % PAGE as u64 } else { offset }
+    }
+
+    fn window(&self) -> u64 {
+        (self.groups * self.chunks) as u64
+    }
+}
+
+/// Runs `work`. If the disk turns out not to support unbuffered access after
+/// all, runs it again without.
+fn with_plan<T>(len: u64, disk: Disk, mut work: impl FnMut(Plan) -> io::Result<T>) -> io::Result<T> {
+    const INVALID_PARAMETER: i32 = 87;
+    let plan = Plan::new(len, disk);
+    match work(plan) {
+        Err(e) if plan.direct && e.raw_os_error() == Some(INVALID_PARAMETER) => work(Plan { direct: false, ..plan }),
+        r => r,
+    }
+}
+
+/// Produces a file of `len` bytes window by window. `unit` is the number of
+/// bytes each chunk takes up in it. `fill` makes the bytes of a window that
+/// starts at the given chunk; meanwhile the window before it is written.
+/// `written` is told how many chunks are finished and may stop the work.
+fn produce(
+    out: &File,
+    len: u64,
+    unit: usize,
+    plan: Plan,
+    fill: impl Fn(u64, &mut [u8]) -> io::Result<()> + Sync,
+    mut written: impl FnMut(u64) -> io::Result<()>,
+) -> io::Result<()> {
+    let direct = if plan.direct {
+        out.set_len(len)?; // Reserves the space in one piece.
+        Some(platform::reopen(out, true, true)?)
+    } else {
+        None
+    };
+    let target = direct.as_ref().unwrap_or(out);
+    let window = plan.window() * unit as u64;
+    // `start..end` of the file belongs to the window; the buffer begins with
+    // the end of the window before it, back to a whole block.
+    let range = |i: u64| (len.min(i * window), len.min((i + 1) * window));
+    let buffer = || Pages::new((window.min(len) as usize).next_multiple_of(PAGE) + 2 * PAGE);
+    let make = |i: u64, buf: &mut Pages| {
+        let (start, end) = range(i);
+        let base = plan.floor(start);
+        fill(i * plan.window(), &mut buf[(start - base) as usize..(end - base) as usize])
+    };
+    let write = |i: u64, buf: &mut Pages| {
+        let (start, end) = range(i);
+        let base = plan.floor(start);
+        let mut to = plan.floor(end);
+        if end == len && to < end {
+            buf[(end - base) as usize..].fill(0);
+            to += PAGE as u64;
+        }
+        platform::write_at(target, &buf[..(to - base) as usize], base)
+    };
+    let mut now = buffer();
+    let mut next = if window < len { buffer() } else { Pages::new(0) };
+    make(0, &mut now)?;
+    for i in 0.. {
+        let (start, end) = range(i);
+        if end == len {
+            write(i, &mut now)?;
+        } else {
+            let (base, rest) = (plan.floor(start), plan.floor(end));
+            next[..(end - rest) as usize].copy_from_slice(&now[(rest - base) as usize..(end - base) as usize]);
+            if plan.is_wide() {
+                let (a, b) = rayon::join(|| write(i, &mut now), || make(i + 1, &mut next));
+                a.and(b)?;
+            } else {
+                write(i, &mut now)?;
+                make(i + 1, &mut next)?;
             }
-            cipher.seal(index, &plain[..n], &mut sealed);
-            out.write_all(&sealed)?;
-            index += 1;
-            tick(size.min(index * CHUNK as u64) - (index - 1) * CHUNK as u64)?;
-            n = if size == index * CHUNK as u64 { read_full(src, &mut plain)? } else { 0 };
         }
-        plain.fill(0);
-        while index * (CHUNK as u64) < padded(size) {
-            let n = (padded(size) - index * CHUNK as u64).min(CHUNK as u64) as usize;
-            cipher.seal(index, &plain[..n], &mut sealed);
-            out.write_all(&sealed)?;
-            index += 1;
+        written(((i + 1) * plan.window()).min(len.div_ceil(unit as u64)))?;
+        if end == len {
+            break;
         }
-        out.sync_all()?;
-        verify(&cipher, &out, padded(size))?;
-        Ok(size)
-    })();
-    if result.is_err() {
-        drop(out);
-        let _ = fs::remove_file(&path);
+        std::mem::swap(&mut now, &mut next);
     }
-    result
-}
-
-fn verify(cipher: &ChunkCipher, file: &File, size: u64) -> io::Result<()> {
-    if file.metadata()?.len() != sealed_len(size) {
-        return Err(damaged());
-    }
-    let mut buf = Zeroizing::new(vec![0u8; SEALED_CHUNK]);
-    for index in 0..size.div_ceil(CHUNK as u64) {
-        let n = read_at_full(file, &mut buf, index * SEALED_CHUNK as u64)?;
-        cipher.open(index, &mut buf[..n]).ok_or_else(damaged)?;
+    if plan.direct {
+        out.set_len(len)?; // Without the rest of the last block.
     }
     Ok(())
 }
 
-fn read_at_full(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        match file.seek_read(&mut buf[n..], offset + n as u64) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
+/// Calls `work` for each group of `chunks` chunks in `buf`, with a handle of its
+/// own to `file`, since Windows runs only one operation at a time on a handle.
+fn in_groups(
+    file: &File,
+    plan: Plan,
+    first: u64,
+    group: usize,
+    buf: &mut [u8],
+    work: impl Fn(&File, u64, &mut [u8]) -> io::Result<()> + Sync,
+) -> io::Result<()> {
+    if !plan.is_wide() {
+        return work(file, first, buf);
     }
-    Ok(n)
+    buf.par_chunks_mut(group).enumerate().try_for_each(|(i, part)| {
+        work(&platform::reopen(file, false, plan.direct)?, first + (i * plan.chunks) as u64, part)
+    })
 }
 
-/// Decrypts a whole file into `dst`.
+/// Reports progress in plaintext bytes.
+fn ticker(len: u64, mut tick: impl FnMut(u64) -> io::Result<()>) -> impl FnMut(u64) -> io::Result<()> {
+    let mut done = 0;
+    move |chunks| {
+        let now = len.min(chunks * CHUNK as u64).max(done);
+        let new = now - std::mem::replace(&mut done, now);
+        tick(new)
+    }
+}
+
+/// Encrypts all of `src` into a new blob, sends it to the disk, then reads it
+/// back and authenticates every chunk. Returns the number of plaintext bytes.
+/// `tick` is called with the bytes done and may abort with an error. Nobody
+/// may be able to change `src` meanwhile. See [`Disk::settle`] for when the
+/// blob is certain to be on disk.
+pub fn encrypt(
+    data_dir: &Path,
+    master: &Key,
+    id: BlobId,
+    src: &File,
+    disk: Disk,
+    mut tick: impl FnMut(u64) -> io::Result<()>,
+) -> io::Result<u64> {
+    let size = src.metadata()?.len();
+    if size == 0 {
+        return Ok(0); // Empty files have no blob.
+    }
+    let cipher = ChunkCipher::new(master, id);
+    let path = path(data_dir, &id);
+    let stored = padded(size);
+    let changed = || io::Error::other("it was changed by another program meanwhile");
+
+    let fill = |plan: Plan, file: &File, first: u64, part: &mut [u8]| {
+        // Unbuffered reads need whole blocks, so they cannot go into the
+        // spaces between nonces and tags.
+        let start = first * CHUNK as u64;
+        let mut blocks = Pages::new(if plan.direct { part.len().div_ceil(SEALED_CHUNK) * CHUNK } else { 0 });
+        let got = platform::read_at(file, &mut blocks, start)?;
+        for (index, sealed) in (first..).zip(part.chunks_mut(SEALED_CHUNK)) {
+            let at = index * CHUNK as u64;
+            let body = NONCE_LEN..sealed.len() - TAG_LEN;
+            let plain = &mut sealed[body];
+            let real = size.saturating_sub(at).min(plain.len() as u64) as usize;
+            if real == 0 {
+                // Only padding from here on.
+            } else if plan.direct {
+                let from = (at - start) as usize;
+                plain[..real].copy_from_slice(blocks[..got].get(from..from + real).ok_or_else(changed)?);
+            } else if platform::read_at(file, &mut plain[..real], at)? != real {
+                return Err(changed());
+            }
+            plain[real..].fill(0);
+            cipher.seal_in_place(index, sealed);
+        }
+        Ok(())
+    };
+    let mut attempt = |plan: Plan| {
+        let out = create_blob(&path)?;
+        let result = (|| {
+            let group = plan.chunks * SEALED_CHUNK;
+            produce(
+                &out,
+                sealed_len(stored),
+                SEALED_CHUNK,
+                plan,
+                |first, buf| in_groups(src, plan, first, group, buf, |f, i, part| fill(plan, f, i, part)),
+                ticker(size, &mut tick),
+            )?;
+            disk.settle(&out)?;
+            verify(&cipher, &out, stored, plan)
+        })();
+        if result.is_err() {
+            drop(out);
+            let _ = fs::remove_file(&path);
+        }
+        result
+    };
+    with_plan(size, disk, &mut attempt)?;
+    Ok(size)
+}
+
+fn create_blob(path: &Path) -> io::Result<File> {
+    let create = || OpenOptions::new().read(true).write(true).create_new(true).open(path);
+    create().or_else(|e| {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
+        }
+        fs::create_dir_all(path.parent().expect("blobs live in a subdirectory"))?;
+        create()
+    })
+}
+
+fn verify(cipher: &ChunkCipher, file: &File, size: u64, plan: Plan) -> io::Result<()> {
+    if file.metadata()?.len() != sealed_len(size) {
+        return Err(damaged());
+    }
+    let group = (plan.chunks * CHUNK) as u64;
+    let check = |file: &File, i: u64, buf: &mut Pages| {
+        let first = i * plan.chunks as u64;
+        let chunks = (size.min((i + 1) * group) - i * group).div_ceil(CHUNK as u64);
+        open_chunks(cipher, file, first, chunks, plan.direct, buf, |_, _| Ok(()))
+    };
+    let groups = size.div_ceil(group);
+    let room = (size.min(group) as usize).div_ceil(CHUNK) * SEALED_CHUNK + 2 * PAGE;
+    if !plan.is_wide() {
+        let mut buf = Pages::new(room);
+        return (0..groups).try_for_each(|i| check(file, i, &mut buf));
+    }
+    let next = AtomicU64::new(0);
+    (0..2 * plan.groups).into_par_iter().try_for_each(|_| {
+        let file = platform::reopen(file, false, plan.direct)?;
+        let mut buf = Pages::new(room);
+        loop {
+            let i = next.fetch_add(1, Relaxed);
+            if i >= groups {
+                return Ok(());
+            }
+            check(&file, i, &mut buf)?;
+        }
+    })
+}
+
+/// Reads `count` chunks from `first` on, and hands each one's plaintext to `use_it`.
+fn open_chunks(
+    cipher: &ChunkCipher,
+    file: &File,
+    first: u64,
+    count: u64,
+    direct: bool,
+    buf: &mut Pages,
+    mut use_it: impl FnMut(u64, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let start = first * SEALED_CHUNK as u64;
+    let skip = if direct { (start % PAGE as u64) as usize } else { 0 };
+    let mut wanted = skip + count as usize * SEALED_CHUNK;
+    if direct {
+        wanted = wanted.next_multiple_of(PAGE);
+    }
+    let n = platform::read_at(file, &mut buf[..wanted], start - skip as u64)?;
+    let sealed = buf[..n].get_mut(skip..).ok_or_else(damaged)?;
+    for i in 0..count {
+        let at = i as usize * SEALED_CHUNK;
+        let end = sealed.len().min(at + SEALED_CHUNK);
+        let chunk = sealed.get_mut(at..end).ok_or_else(damaged)?;
+        use_it(first + i, cipher.open(first + i, chunk).ok_or_else(damaged)?)?;
+    }
+    Ok(())
+}
+
+/// Decrypts a whole file into the empty file `dst`.
 pub fn decrypt(
     data_dir: &Path,
     master: &Key,
     data: &FileData,
-    dst: &mut File,
+    dst: &File,
+    disk: Disk,
     mut tick: impl FnMut(u64) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut blob = OpenBlob::new(data_dir, master, data.blob);
-    let mut buf = Zeroizing::new(vec![0u8; CHUNK]);
-    let mut pos = 0;
-    while pos < data.valid {
-        let n = blob.read(&mut buf, pos, data.size, data.valid)?;
-        dst.write_all(&buf[..n])?;
-        pos += n as u64;
-        tick(n as u64)?;
+    let valid = data.valid.min(data.size);
+    if valid > 0 {
+        let src = File::open(path(data_dir, &data.blob)).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => damaged(),
+            _ => e,
+        })?;
+        // Checked before space for it is reserved.
+        if src.metadata()?.len() < sealed_len(valid) {
+            return Err(damaged());
+        }
+        let cipher = ChunkCipher::new(master, data.blob);
+        with_plan(valid, disk, |plan| {
+            let fill = |file: &File, first: u64, part: &mut [u8]| {
+                let count = part.len().div_ceil(CHUNK);
+                let mut buf = Pages::new(count * SEALED_CHUNK + 2 * PAGE);
+                open_chunks(&cipher, file, first, count as u64, plan.direct, &mut buf, |index, plain| {
+                    let at = (index - first) as usize * CHUNK;
+                    let wanted = (part.len() - at).min(CHUNK);
+                    // Bytes past `valid` are left over from before the file shrank.
+                    part[at..at + wanted].copy_from_slice(plain.get(..wanted).ok_or_else(damaged)?);
+                    Ok(())
+                })
+            };
+            produce(
+                dst,
+                valid,
+                CHUNK,
+                plan,
+                |first, buf| in_groups(&src, plan, first, plan.chunks * CHUNK, buf, fill),
+                ticker(valid, &mut tick),
+            )
+        })?;
     }
     // Anything past `valid` is zeros, which extending the file provides.
     dst.set_len(data.size)
@@ -256,14 +475,14 @@ impl OpenBlob {
             buf.resize(SEALED_CHUNK, 0);
             let result = self
                 .file(false)
-                .and_then(|f| read_at_full(f, &mut buf, index * SEALED_CHUNK as u64))
+                .and_then(|f| platform::read_at(f, &mut buf, index * SEALED_CHUNK as u64))
                 .and_then(|n| {
                     let len = self.cipher.open(index, &mut buf[..n]).ok_or_else(damaged)?.len();
                     if len < wanted { Err(damaged()) } else { Ok(len) }
                 });
             match result {
                 Ok(len) => {
-                    buf.copy_within(crate::crypto::NONCE_LEN..crate::crypto::NONCE_LEN + len, 0);
+                    buf.copy_within(NONCE_LEN..NONCE_LEN + len, 0);
                     buf.truncate(len);
                 }
                 Err(e) => {
@@ -359,10 +578,7 @@ impl OpenBlob {
         let mut sealed = Vec::with_capacity(SEALED_CHUNK);
         self.cipher.seal(index, &self.chunk, &mut sealed);
         let file = self.file(true)?;
-        let mut done = 0;
-        while done < sealed.len() {
-            done += file.seek_write(&sealed[done..], start + done as u64)?;
-        }
+        platform::write_at(file, &sealed, start)?;
         self.dirty = false;
         self.unsynced = true;
         Ok(())
@@ -483,7 +699,7 @@ mod tests {
             let src = dir.path().join("src");
             fs::write(&src, vec![id; len]).unwrap();
             let mut ticks = 0;
-            let size = encrypt(dir.path(), &master, [id; 16], &mut File::open(&src).unwrap(), |n| {
+            let size = encrypt(dir.path(), &master, [id; 16], &File::open(&src).unwrap(), Disk::of(dir.path()), |n| {
                 ticks += n;
                 Ok(())
             });
@@ -501,6 +717,128 @@ mod tests {
         assert_eq!(stored(3, 1_000_000), stored(4, 1_000_500));
         assert_eq!(stored(5, 65_536), sealed_len(65_536));
         assert_ne!(stored(6, 65_537), sealed_len(65_537));
+    }
+
+    const DISKS: [Disk; 4] = [
+        Disk { together: false, direct: false },
+        Disk { together: true, direct: false },
+        Disk { together: false, direct: true },
+        Disk { together: true, direct: true },
+    ];
+
+    fn noise(len: u64) -> Vec<u8> {
+        let mut x = len | 1;
+        let mut words = std::iter::repeat_with(|| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()
+        });
+        let mut out: Vec<u8> = words.by_ref().take(len as usize / 8 + 1).flatten().collect();
+        out.truncate(len as usize);
+        out
+    }
+
+    /// Whatever the disk allows, the result must be what the virtual drive
+    /// reads and writes, and must decrypt to the original.
+    #[test]
+    fn all_ways_to_write_agree() {
+        const WINDOW: u64 = 16 << 20;
+        let chunk = CHUNK as u64;
+        let sizes = [
+            1, 4095, 4096, 4097, chunk - 1, chunk, chunk + 1, 16 * chunk - 1, 16 * chunk, 16 * chunk + 1, 40 * chunk + 5,
+            LARGE - 1, LARGE, LARGE + 1, WINDOW - 1, WINDOW, WINDOW + 1, WINDOW + 4096, 2 * WINDOW + 3 * chunk + 77,
+        ];
+        let master = Key::generate();
+        std::thread::scope(|s| {
+            for disk in DISKS {
+                let master = &master;
+                s.spawn(move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    for (i, size) in sizes.into_iter().enumerate() {
+                        let id = [i as u8; 16];
+                        let plain = noise(size);
+                        let src = dir.path().join("src");
+                        fs::write(&src, &plain).unwrap();
+                        let mut ticks = 0;
+                        let n = encrypt(dir.path(), master, id, &File::open(&src).unwrap(), disk, |n| {
+                            ticks += n;
+                            Ok(())
+                        });
+                        assert_eq!((n.unwrap(), ticks), (size, size));
+                        let stored = path(dir.path(), &id);
+                        assert_eq!(fs::metadata(&stored).unwrap().len(), sealed_len(padded(size)));
+
+                        let mut back = vec![0; size as usize];
+                        OpenBlob::new(dir.path(), master, id).read(&mut back, 0, size, size).unwrap();
+                        assert!(back == plain, "{disk:?}: {size} bytes were stored wrongly");
+
+                        // A file that was extended on the drive ends in zeros.
+                        for (size, valid) in [(size, size), (size + 5000, size), (size, size - 1)] {
+                            let data = FileData { blob: id, size, valid, ..FileData::empty() };
+                            let dst = File::create(dir.path().join("dst")).unwrap();
+                            let mut ticks = 0;
+                            decrypt(dir.path(), master, &data, &dst, disk, |n| {
+                                ticks += n;
+                                Ok(())
+                            })
+                            .unwrap();
+                            assert_eq!(ticks, valid);
+                            let mut want = plain[..valid as usize].to_vec();
+                            want.resize(size as usize, 0);
+                            let back = fs::read(dir.path().join("dst")).unwrap();
+                            assert!(back == want, "{disk:?}: {valid} of {size} bytes were restored wrongly");
+                        }
+                        fs::remove_file(stored).unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    /// Large files are read in pieces by many threads. None may miss damage.
+    #[test]
+    fn damage_in_large_files_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let master = Key::generate();
+        let id = [1; 16];
+        let size = (20 << 20) + 123;
+        let src = dir.path().join("src");
+        fs::write(&src, noise(size)).unwrap();
+        encrypt(dir.path(), &master, id, &File::open(&src).unwrap(), DISKS[3], |_| Ok(())).unwrap();
+        let blob = path(dir.path(), &id);
+        let good = fs::read(&blob).unwrap();
+        // The rest is padding. It is checked after writing, but never read.
+        let chunks = (size as usize).div_ceil(CHUNK);
+        assert!(good.len() > (chunks + 2) * SEALED_CHUNK);
+        // Returns whether all ways to decrypt and to check notice the damage.
+        let noticed = |bytes: &[u8]| {
+            fs::write(&blob, bytes).unwrap();
+            let results = DISKS.map(|disk| {
+                let data = FileData { blob: id, size, valid: size, ..FileData::empty() };
+                let dst = File::create(dir.path().join("dst")).unwrap();
+                let plan = Plan::new(size, disk);
+                let file = File::open(&blob).unwrap();
+                let checked = verify(&ChunkCipher::new(&master, id), &file, padded(size), plan);
+                (decrypt(dir.path(), &master, &data, &dst, disk, |_| Ok(())).is_err(), checked.is_err())
+            });
+            assert!(results.iter().all(|r| *r == results[0]), "{results:?}");
+            results[0]
+        };
+        assert_eq!(noticed(&good), (false, false));
+        for chunk in [0, 63, 64, 255, 256, 300, chunks - 1] {
+            let mut bad = good.clone();
+            bad[chunk * SEALED_CHUNK + 1000] ^= 1;
+            assert_eq!(noticed(&bad), (true, true), "a change in chunk {chunk}");
+            let mut bad = good.clone();
+            let other = (chunk + 64) % chunks;
+            bad.copy_within(other * SEALED_CHUNK..(other + 1) * SEALED_CHUNK, chunk * SEALED_CHUNK);
+            assert_eq!(noticed(&bad), (true, true), "a copy of chunk {other} in place of {chunk}");
+        }
+        for len in [0, SEALED_CHUNK, 256 * SEALED_CHUNK, (chunks - 1) * SEALED_CHUNK + 100] {
+            assert_eq!(noticed(&good[..len]), (true, true), "only {len} bytes were left");
+        }
+        assert_eq!(noticed(&good[..chunks * SEALED_CHUNK]), (false, true), "without padding");
     }
 
     #[test]
